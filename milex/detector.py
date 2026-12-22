@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -14,6 +17,8 @@ BASE = "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0
 MODELS = {
     "yolox_s": {"size": 640, "sha256": "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063"},
     "yolox_m": {"size": 640, "sha256": "21ff6cfdeb53b013bac2249599e55f00bff3cfdfdab37ed7a4620818c1d15b3f"},
+    "siglip": {"url": "https://huggingface.co/Xenova/siglip-base-patch16-224/resolve/4649052661e53c7000355844105f8a1792088239/onnx/vision_model_quantized.onnx",
+               "sha256": "ef14a954f3d57e1806666432bd9785004c1dc27100aa260eee0cb0f10a5de058"},
     "yolox_tiny": {"size": 416, "sha256": "427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7"},
 }
 PERSON, CHAIR, TABLE = 0, 56, 60
@@ -22,17 +27,33 @@ WANTED = np.array(sorted({PERSON, TABLE} | TABLEWARE))
 
 
 def ensure_model(name: str, folder: Path) -> Path:
+    """Download once, resume after a dropped connection, and never use a damaged file."""
     path = folder / f"{name}.onnx"
     if path.exists():
         return path
     folder.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".part")
-    urllib.request.urlretrieve(BASE + path.name, tmp)
-    if hashlib.sha256(tmp.read_bytes()).hexdigest() != MODELS[name]["sha256"]:
-        tmp.unlink()
-        raise RuntimeError(f"checksum mismatch for {path.name}")
-    tmp.replace(path)
-    return path
+    for attempt in range(6):
+        have = tmp.stat().st_size if tmp.exists() else 0
+        request = urllib.request.Request(MODELS[name].get("url", BASE + path.name),
+                                         headers={"Range": f"bytes={have}-"} if have else {})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as r, open(tmp, "ab" if r.status == 206 else "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+        except urllib.error.HTTPError as e:
+            if e.code != 416:      # 416: the file is already complete
+                raise
+        except OSError:
+            if attempt == 5:
+                raise
+            time.sleep(2)
+            continue
+        if hashlib.sha256(tmp.read_bytes()).hexdigest() == MODELS[name]["sha256"]:
+            tmp.replace(path)
+            return path
+        if attempt:                # complete but wrong: start over
+            tmp.unlink()
+    raise RuntimeError(f"checksum mismatch for {path.name}")
 
 
 class Detector:

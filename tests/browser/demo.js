@@ -1,9 +1,9 @@
-import { Engine, hull } from './engine.js'
+import { Engine, hull } from '../../web/browser/engine.js'
 import { CAMERAS, detect, Lens, TABLES } from './sim.js'
 
 /** Six tables, two overlapping cameras. `start` is the clock value of simulation second 0. */
 export function buildDemo(start, rnd) {
-  const engine = new Engine({ seat_confirm: 5, empty_confirm: 8, order_visit: 5, serve_gap: 20, order_late: 40, food_late: 0 })
+  const engine = new Engine({ seat_confirm: 5, empty_confirm: 8, order_visit: 5, trust_visits: true, serve_gap: 20, order_late: 40, food_late: 0 })
   const ids = TABLES.map(() => engine.addTable())
   const cams = Object.entries(CAMERAS).map(([key, c], i) => {
     const lens = new Lens(c), n = p => [p[0] / 960, p[1] / 540], floor = [[3, 2], [9, 2], [9, 6], [3, 6]]

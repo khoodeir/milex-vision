@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from milex import demo
+import simulator as demo
 from milex.app import create_app
 from milex.engine import Engine
 from milex.store import Store
@@ -12,7 +12,7 @@ from milex.tables import Observation
 
 
 class NoSource:
-    status, error = "live", ""
+    status, error, loops = "live", "", 0
 
     def __init__(self, *_):
         pass
@@ -21,7 +21,7 @@ class NoSource:
         pass
 
     def latest(self):
-        return 0, 0, None, None
+        return 0, 0, None
 
 
 @pytest.fixture
@@ -29,6 +29,8 @@ def store(monkeypatch):
     monkeypatch.setattr("milex.engine.Source", NoSource)
     s = Store(":memory:")
     demo.seed(s)
+    # Simulated people have no faces, notepads or plates to look at, so visits stand in for them here.
+    s.save_settings({"trust_visits": True})
     return s
 
 
@@ -210,3 +212,73 @@ def test_report(store):
     assert (r["sessions"], r["guests"], r["avg_wait"], r["avg_stay"]) == (1, 3, 120, 1800)
     assert sum(r["hours"]) == 1 and np.isclose(r["tables"][0]["avg_wait"], 120)
     assert store.report(5000, 6000)["avg_wait"] is None
+
+
+# ---------------------------------------------------------------- evidence
+def seat(engine, tid=1, start=1000.0, seconds=30, **seen):
+    for i in range(int(seconds * 2)):
+        for e in engine.tables[tid].update(start + i / 2, Observation(2, **seen), engine.rules()):
+            engine._handle(e, start + i / 2)
+    return start + seconds
+
+
+def test_moments_are_answered_and_undone(client, store):
+    engine = client.app.state.engine
+    store.save_settings({"trust_visits": False})
+    engine.settings = store.settings()
+    with engine.lock:
+        now = seat(engine, seconds=30)
+        now = seat(engine, start=now, seconds=12, staff=True)
+        seat(engine, start=now, seconds=8)
+    question = client.get("/api/moments").json()[0]
+    assert question["type"] == "ask_order" and engine.tables[1].phase == "waiting"
+    assert client.post(f"/api/moments/{question['id']}/yes").status_code == 200
+    assert engine.tables[1].phase == "ordered"
+    order = client.get("/api/moments").json()[0]
+    assert order["type"] == "ordered" and order["how"] == "answer"
+    client.post(f"/api/moments/{order['id']}/no")
+    assert engine.tables[1].phase == "waiting"
+    assert store.report(0, 9e9)["checked"] == 1 and store.report(0, 9e9)["right"] == 0
+    assert client.post("/api/moments/999/yes").status_code == 404
+    assert client.get("/api/moments/999.jpg").status_code == 404
+
+
+def test_every_event_keeps_a_picture_and_old_pictures_go(store, tmp_path):
+    engine = Engine(store, tmp_path)
+    simulate(engine, 40)
+    rows = store.all("SELECT * FROM moments WHERE type IN ('seated','ordered')")
+    assert rows and all(r["photo"][:2] == b"\xff\xd8" for r in rows)
+    store.forget_photos(demo.EPOCH + 20 * 86400)
+    assert not store.all("SELECT 1 FROM moments WHERE photo IS NOT NULL")
+
+
+def test_upload_stays_in_its_folder(store, tmp_path):
+    with TestClient(create_app(store, tmp_path, videos=tmp_path / "videos")) as c:
+        r = c.post("/api/videos?name=../../evil%20فيديو.mp4", content=b"abc")
+        path = tmp_path.joinpath("videos").resolve()
+        assert r.status_code == 200 and str(path) in r.json()["path"]
+        assert [f.read_bytes() for f in path.iterdir()] == [b"abc"]
+        assert c.post("/api/videos?name=run.exe", content=b"abc").status_code == 422
+
+
+def test_check_then_add_a_whole_recorder(client, store):
+    from rtsp_server import FakeCamera
+    with FakeCamera({f"/cam/realmonitor?channel={n}&": n for n in (1, 2, 3)}) as cam:
+        login = {"host": "127.0.0.1", "port": cam.port, "user": "admin", "password": "p@ss:1"}
+        got = client.post("/api/check", json=login).json()
+        assert got["brand"] == "dahua" and [c["channel"] for c in got["channels"]] == [1, 2, 3]
+        assert all(c["photo"].startswith("data:image/jpeg") for c in got["channels"])
+        assert "p@ss" not in str(got)
+        bad = client.post("/api/check", json={**login, "password": "x"}).json()
+        assert bad["channels"] == [] and "الباسورد" in bad["error"]
+        many = [{"channel": n, "name": f"c{n}", "area": "الصالة"} for n in (1, 3)]
+        ids = client.post("/api/cameras/many", json={**login, "brand": "dahua", "channels": many}).json()["ids"]
+        assert len(ids) == 2 and "channel=3" in store.cameras()[-1]["url"]
+
+
+def test_a_repeated_recording_is_a_new_visit(store, tmp_path):
+    engine = Engine(store, tmp_path)
+    simulate(engine, 20)
+    assert engine.tables[1].phase == "waiting"
+    engine._start_over(engine.cameras[1])
+    assert engine.tables[1].phase == "empty" and not store.open_sessions()

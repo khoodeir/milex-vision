@@ -13,19 +13,23 @@ import cv2
 import numpy as np
 
 from . import geometry as geo
+from . import look
 from .detector import PERSON, TABLE, TABLEWARE, Detector
+from .dishes import Dishes
 from .fusion import merge_people, merge_tables
 from .notify import Notifier
 from .sources import Source, mask
 from .staff import signature, similarity, swatch
 from .store import Store
-from .tables import EMPTY, ORDERED, WAITING, Observation, Rules, Table
+from .tables import EATING, EMPTY, ORDERED, WAITING, Observation, Rules, Table
 from .tracker import Tracker, iou_matrix
 
 log = logging.getLogger("milex")
 
 FRESH = 8.0           # older camera results are ignored
 MIN_PERIOD = 0.2      # at most 5 analysed frames per second per camera
+ACT_FRESH = 4.5       # what the waiter was doing this long ago still counts
+SAME_PERSON = 0.78    # likeness between two looks at one person
 SETTLED = 180.0       # nobody serves one table for this long: it is a guest
 STAFF_REACH_M = 2.2   # a waiter further than this is not serving the table
 SEATED_M = 1.6         # people this close to a busy table are its guests
@@ -47,13 +51,18 @@ class CameraRuntime:
         self.zones: dict[int, np.ndarray] = {}
         self.matrix = None
         self.seq = 0
+        self.loops = 0
         self.ts = 0.0
         self.shown = None                      # (frame, tracks) last analysed
         self.tables: dict[int, Observation] = {}
+        self.dishes: dict[int, Dishes] = {}
+        self.past: deque = deque(maxlen=4)     # a picture every 2 s, to look back before a visit
+        self.before: dict[int, np.ndarray | None] = {}      # table -> that picture, as JPEG
         self.loose: list = []                  # people not sitting at a table
         self.ms = 0.0
         self.fps = 0.0
         self.hits: list[dict] = []             # recurring dining-table boxes
+        self.plates: list[dict] = []           # dishes both models agree on
         self.frames = 0
         self.hints: list[str] = []             # what hurts accuracy on this camera
         self.checked = 0.0
@@ -72,6 +81,8 @@ class Engine:
         self.sessions: dict[int, int] = {}
         self.blind: set[int] = set()
         self.detector: Detector | None = None
+        self.look: look.Look | None = None
+        self.visits: dict[int, tuple[float, float]] = {}   # table -> first and last sight of a waiter
         self.model_error = ""
         self._model_retry = 0.0
         self._saved = 0.0
@@ -151,29 +162,59 @@ class Engine:
         with self.lock:
             due = sorted(self.cameras.values(), key=lambda c: c.ts)
         for cam in due:
-            seq, ts, frame, ready = cam.source.latest()
+            seq, ts, frame = cam.source.latest()
             if frame is None or seq == cam.seq or ts - cam.ts < MIN_PERIOD:
                 continue
+            if cam.source.loops != cam.loops:
+                cam.loops = cam.source.loops
+                self._start_over(cam)
             t0 = time.perf_counter()
-            if ready is None:
-                if not self._load_model():
-                    continue
-                ready = self.detector(frame)
+            if not self._load_model():
+                continue
+            ready = self.detector(frame)
             cam.ms = 0.8 * cam.ms + 200 * (time.perf_counter() - t0) if cam.ms else \
                 1000 * (time.perf_counter() - t0)
             with self.lock:
                 self.ingest(cam, seq, ts, frame, *ready)
+            self.look_closer(cam, frame)
             return True
         return False
 
+    def look_closer(self, cam, frame):
+        """One closer look per picture. A new dish does not take the turn of the people."""
+        for _ in range(2 if self.look else 0):
+            with self.lock:
+                job = self.closer_look(cam, frame)
+            if not job:
+                return
+            crop, apply, dish = job
+            emb = self.look(crop)         # the slow part runs without holding the lock
+            with self.lock:
+                apply(emb)
+            if not dish:
+                return
+
+    def _start_over(self, cam):
+        """A recording began again: its guests are not the same visit any more."""
+        with self.lock:
+            cam.tracker, cam.dishes, cam.before = Tracker(), {}, {}
+            cam.past.clear()
+            for tid in cam.zones:
+                self.visits.pop(tid, None)
+                if self.tables[tid].phase != EMPTY:
+                    self._handle(self.tables[tid].close())
+
     def _load_model(self) -> bool:
         name = self.settings["model"]
-        if self.detector and self.detector.name == name:
+        if self.detector and self.detector.name == name and self.look:
             return True
         if time.time() < self._model_retry:
             return self.detector is not None
         try:
-            self.detector, self.model_error = Detector(name, self.models), ""
+            if not self.detector or self.detector.name != name:
+                self.detector = Detector(name, self.models)
+            self.look = self.look or look.Look(self.models)
+            self.model_error = ""
             return True
         except Exception as e:
             log.exception("model load failed")
@@ -209,20 +250,40 @@ class Engine:
             book = t.stand_time if t.staff else t.guest_time
             book[t.table] = book.get(t.table, 0) + step
 
+            if t.at != t.table:
+                t.at, t.since = t.table, ts
         observed = {tid: Observation() for tid in zones}
+        if not cam.past or ts - cam.past[-1][0] >= 2:
+            cam.past.append((ts, cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])[1]))
         for t in tracks:
             if t.table is None:
                 continue
             if t.staff:
                 observed[t.table].staff = True
-            else:
+            elif not self.look or t.looks >= 2 or ts - t.first_ts > 8:    # do not count a stranger yet
                 observed[t.table].guests += 1
-        for box in boxes[np.isin(cls, list(TABLEWARE))]:
-            c = (float((box[0] + box[2]) / 2), float((box[1] + box[3]) / 2))
-            for tid, poly in zones.items():
-                if cv2.pointPolygonTest(poly.astype(np.float32).reshape(-1, 1, 2), c, False) >= 0:
-                    observed[tid].tableware += 1
-                    break
+        for t in tracks:
+            if t.staff and t.table is not None:
+                first, last = self.visits.get(t.table, (0, 0))
+                fresh = ts - last >= 15
+                self.visits[t.table] = (max(t.since, ts - 10) if fresh else first, ts)
+                if fresh:                      # every camera on this table remembers how it looked
+                    for c in self.cameras.values():
+                        if t.table in c.zones:
+                            c.before[t.table] = c.past[0][1] if c.past else None
+                recent = [m for at, m in t.acts if ts - at < ACT_FRESH]
+                if len(recent) >= 2 and np.mean(recent) >= look.WRITING:
+                    observed[t.table].writing = True
+        ware = boxes[np.isin(cls, list(TABLEWARE)) & (conf >= 0.3)]
+        for tid, poly in zones.items():
+            shape = poly.astype(np.float32).reshape(-1, 1, 2)
+            here = [b for b in ware if cv2.pointPolygonTest(
+                shape, (float((b[0] + b[2]) / 2), float((b[1] + b[3]) / 2)), False) >= 0]
+            dishes = cam.dishes.setdefault(tid, Dishes())
+            dishes.update(ts, here, self.visits.get(tid))
+            food, drink = dishes.arrived("food"), dishes.arrived("drink")
+            observed[tid].food = food and food.first
+            observed[tid].drink = drink and drink.first
         cam.tables = observed
         cam.loose = []
         for t in tracks:
@@ -234,9 +295,13 @@ class Engine:
                 spot = geo.to_floor(cam.matrix, foot)
             cam.loose.append((t.staff, spot))
         cam.shown = (frame, [
-            {"box": (t.box / np.tile(size, 2)).round(4).tolist(), "staff": t.staff, "table": t.table}
+            {"id": t.id, "box": (t.box / np.tile(size, 2)).round(4).tolist(), "staff": t.staff, "table": t.table,
+             "known": t.looks >= 2 or not self.look,
+            "writing": bool(t.staff and t.table is not None and observed[t.table].writing)}
             for t in tracks
         ])
+        cam.plates = [{"box": (d.box / np.tile(size, 2)).round(4).tolist(), "kind": d.kind}
+                      for ds in cam.dishes.values() for d in ds.items if d.kind and ts - d.last < 2]
         self._collect_tables(cam, boxes[cls == TABLE] / np.tile(size, 2))
         cam.sizes.extend(t.height / size[1] for t in tracks)
         if ts - cam.checked > 5:
@@ -245,7 +310,7 @@ class Engine:
 
     def _best_zone(self, cam, t, zones, size):
         # A waiter stands beside the table, so staff get a slightly larger zone.
-        likely_staff = t.roamer or t.uniform > 0.6
+        likely_staff = t.roamer or t.uniform > 0.6 or t.looks >= 2 and t.odds > 0.3
         scores = {
             tid: geo.overlap(t.box, geo.scale_polygon(poly, 1.25) if likely_staff else poly)
             for tid, poly in zones.items()
@@ -264,8 +329,68 @@ class Engine:
                 return nearest if reach[nearest] <= STAFF_REACH_M else None
         return max(scores, key=scores.get)
 
+    def closer_look(self, cam, frame):
+        """Pick the one person or dish worth a closer look now: (picture, what to do with the answer, is it a dish)."""
+        ts, tracks = cam.ts, [t for t in cam.tracker.tracks if t.ts == cam.ts and (t.confirmed or t.score > 0.6)]
+        for tid, dishes in cam.dishes.items():
+            dish = dishes.unsure(ts)
+            if dish and dish.kind:
+                jpg = cam.before.get(tid)
+                crop = None if jpg is None else look.dish_crop(cv2.imdecode(jpg, cv2.IMREAD_COLOR), dish.box)
+                if crop is not None:
+                    return crop, lambda emb: dish.compare(look.dish_kind(emb)), True
+                dish.compare(dish.kind)    # nothing to compare with: do not claim it was served
+            elif dish and (crop := look.dish_crop(frame, dish.box)) is not None:
+                return crop, lambda emb: dish.vote(look.dish_kind(emb), ts), True
+
+        def urgency(t):
+            if not t.looks or not t.looked:
+                return 100.0
+            settled = t.looks >= 4 and abs(t.odds) > 1.2
+            every = 15.0 if settled else 0.6
+            if t.staff and t.table in self.tables:        # is the order being written right now?
+                every = 0.4 if self.tables[t.table].phase == WAITING else 1.5
+            return (ts - t.looked) / every
+
+        examples = self.settings["staff_colors"]
+        for t in sorted(tracks, key=urgency, reverse=True):
+            if urgency(t) < 1:
+                break
+            if self._hidden(t, tracks):
+                continue
+            crop = look.person_crop(frame, t.box)
+            if crop is None:
+                continue
+
+            def apply(emb, t=t):
+                if t.seen is not None and float(t.seen @ emb) < SAME_PERSON:
+                    t.looks, t.odds, t.staff = 0, 0.0, False     # the tracker slid onto somebody else
+                    t.guest_time, t.stand_time = {}, {}
+                    t.acts.clear()
+                t.seen = emb
+                writing = look.writing_margin(emb)
+                odds = look.staff_odds(emb) + look.taught_odds(emb, examples) + (writing >= look.WRITING)
+                t.looks += 1
+                t.looked = ts
+                # Recent looks count more: people are often half hidden while they walk up.
+                t.odds += (float(np.clip(odds, -4, 4)) - t.odds) / min(t.looks, 4)
+                t.acts.append((ts, writing))
+            return crop, apply, False
+        return None
+
+    @staticmethod
+    def _hidden(t, tracks) -> bool:
+        """Somebody in front covers this person, so a closer look would describe the wrong one."""
+        area = (t.box[2] - t.box[0]) * (t.box[3] - t.box[1])
+        for o in tracks:
+            if o is not t and o.box[3] > t.box[3]:
+                wh = np.minimum(t.box[2:], o.box[2:]) - np.maximum(t.box[:2], o.box[:2])
+                if min(wh) > 0 and wh[0] * wh[1] > 0.5 * area:
+                    return True
+        return False
+
     def _update_uniform(self, t, frame):
-        colors = self.settings["staff_colors"]
+        colors = [c for c in self.settings["staff_colors"] if not c.get("guest")]
         if not colors:
             t.uniform, t.uniform_n = 0.0, 0
             return
@@ -279,22 +404,25 @@ class Engine:
     def _is_staff(self, t, heights, ts) -> bool:
         if t.table is not None and t.stand_time.get(t.table, 0) + t.guest_time.get(t.table, 0) > SETTLED:
             return False
-        if self.settings["staff_colors"]:
+        tid = t.table
+        table = self.tables.get(tid)
+        upright = bool(
+            table and table.phase != EMPTY and ts - table.seated_at > 5
+            and t.guest_time.get(tid, 0) < 10
+            and heights.get(tid, 0) > 0 and t.height >= 1.2 * heights[tid]
+            and t.height >= 1.9 * (t.box[2] - t.box[0])
+        )
+        taught = any(not c.get("guest") for c in self.settings["staff_colors"])
+        if self.look:
+            # The picture decides; standing over seated guests and the uniform colour only support it.
+            odds = t.odds + 0.7 * upright + (1.5 * (2 * t.uniform - 1) if taught and t.uniform_n >= 3 else 0)
+            return t.looks >= 2 and odds > (0 if t.staff else 0.4)
+        if taught:
             return t.uniform_n >= 3 and t.uniform > 0.6
         if not self.settings["staff_behaviour"]:
             return False
         if t.roamer:
             return True
-        tid = t.table
-        if tid is None or tid not in self.tables:
-            return False
-        table = self.tables[tid]
-        upright = (
-            table.phase != EMPTY and ts - table.seated_at > 15
-            and t.guest_time.get(tid, 0) < 10
-            and heights.get(tid, 0) > 0 and t.height >= 1.2 * heights[tid]
-            and t.height >= 1.9 * (t.box[2] - t.box[0])
-        )
         if upright and sum(v >= 3 for v in t.stand_time.values()) >= 3:
             t.roamer = True
         return bool(upright)
@@ -353,6 +481,7 @@ class Engine:
 
     def _save_progress(self):
         self._saved = time.time()
+        self.store.forget_photos(self._saved)
         for tid, sid in self.sessions.items():
             t = self.tables.get(tid)
             if t:
@@ -370,16 +499,21 @@ class Engine:
                 "INSERT INTO sessions(table_id,table_name,seated_at,last_seen,guests_max) VALUES(?,?,?,?,?)",
                 tid, name, event["at"], now, t.guests_max)
         elif kind == "ordered":
+            self._question_over(sid)
             self.store.run("UPDATE sessions SET order_at=?, order_source=? WHERE id=?",
                            event["at"], self.tables[tid].order_source, sid)
             self._settle(tid, "order_late", now)
         elif kind == "served":
+            self._question_over(sid)
             self.store.run("UPDATE sessions SET served_at=? WHERE id=?", event["at"], sid)
             self._settle(tid, "food_late", now)
         elif kind == "reopened":
             self.store.run(
                 "UPDATE sessions SET order_at=NULL, order_source=NULL, served_at=NULL WHERE id=?", sid)
+        elif kind == "unserved":
+            self.store.run("UPDATE sessions SET served_at=NULL WHERE id=?", sid)
         elif kind == "left":
+            self._question_over(sid)
             self.store.run("UPDATE sessions SET left_at=?, last_seen=?, guests_max=? WHERE id=?",
                            event["at"], event["at"], event["guests_max"], sid)
             self.sessions.pop(tid, None)
@@ -394,6 +528,72 @@ class Engine:
                                  now, kind, tid, text, event["level"])
             self.notifier.push({"id": aid, "type": kind, "table": name, "text": text,
                                 "level": event["level"], "waited_seconds": int(event["waited"]), "ts": now})
+
+        if kind in ("seated", "ordered", "served", "drinks", "left", "ask_order", "ask_food"):
+            self.store.run(
+                "INSERT INTO moments(ts,type,how,table_id,table_name,session_id,photo) VALUES(?,?,?,?,?,?,?)",
+                event["at"] or now, kind, event.get("how"), tid, name, self.sessions.get(tid, sid), self._photo(tid, kind))
+
+    def _question_over(self, sid):
+        """An open question is pointless once we know the answer."""
+        self.store.run("DELETE FROM moments WHERE session_id=? AND type LIKE 'ask%' AND verdict IS NULL", sid)
+
+    def _photo(self, tid: int, kind: str) -> bytes | None:
+        """The table at this very moment, with the waiter or the new dish outlined."""
+        if not self.settings["photo_days"]:
+            return None
+        views = [c for c in self.cameras.values() if tid in c.zones and c.shown and tid in c.tables]
+        if not views:
+            return None
+        cam = max(views, key=lambda c: (c.tables[tid].writing, c.tables[tid].food or 0, c.tables[tid].staff,
+                                        c.tables[tid].guests, c.ts))
+        frame, tracks = cam.shown
+        h, w = frame.shape[:2]
+        size = np.array([w, h, w, h])
+        frame = self._blurred(frame, tracks) if self.settings["blur_heads"] else frame.copy()
+        marks = [np.array(t["box"]) * size for t in tracks if t["table"] == tid and t["staff"]] \
+            if kind in ("ordered", "ask_order", "ask_food") else []
+        if kind in ("served", "drinks"):
+            dish = cam.dishes[tid].arrived("food" if kind == "served" else "drink")
+            marks = [dish.box] if dish else []
+        for x1, y1, x2, y2 in np.array(marks, int).reshape(-1, 4).tolist():
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (42, 217, 181), max(2, w // 400), cv2.LINE_AA)
+        zone = cam.zones[tid] * [w, h]
+        people = [np.array(t["box"]) * size for t in tracks if t["table"] == tid]
+        corners = np.concatenate([zone] + [b.reshape(2, 2) for b in people + list(marks)])
+        pad = 0.03 * w
+        x1, y1 = np.maximum(corners.min(0) - pad, 0).astype(int)
+        x2, y2 = np.minimum(corners.max(0) + pad, [w, h]).astype(int)
+        crop = frame[y1:y2, x1:x2]
+        if crop.shape[1] > 720:
+            crop = cv2.resize(crop, (720, int(crop.shape[0] * 720 / crop.shape[1])), interpolation=cv2.INTER_AREA)
+        ok, data = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        return data.tobytes() if ok else None
+
+    def answer(self, moment_id: int, right: bool) -> bool:
+        """A person confirms or rejects what we saw. A rejected reading is undone."""
+        with self.lock:
+            m = next(iter(self.store.all("SELECT * FROM moments WHERE id=?", moment_id)), None)
+            if not m:
+                return False
+            self.store.run("UPDATE moments SET verdict=? WHERE id=?", int(right), moment_id)
+            t = self.tables.get(m["table_id"])
+            if not t or self.sessions.get(m["table_id"]) != m["session_id"]:
+                return True          # an older visit: only the verdict matters
+            event = None
+            if m["type"] == "ask_order" and right and t.phase == WAITING:
+                event = t.mark_ordered(m["ts"])
+            elif m["type"] == "ask_food" and right and t.phase == ORDERED:
+                event = t.mark_served(m["ts"])
+            elif m["type"] == "ordered" and not right and t.phase in (ORDERED, EATING):
+                event = t.undo_order()
+            elif m["type"] == "served" and not right and t.phase == EATING:
+                event = t.undo_served()
+            if event:
+                if not m["type"].startswith("ask"):
+                    self.store.run("UPDATE sessions SET corrected=1 WHERE id=?", m["session_id"])
+                self._handle({**event, "how": "answer"}, time.time())
+            return True
 
     def _settle(self, tid, kind, now):
         """Close alerts whose cause has gone away."""
@@ -462,7 +662,8 @@ class Engine:
                     continue
                 x1, y1, x2, y2 = h["box"]
                 w, t = x2 - x1, y2 - y1
-                x1, x2, y1, y2 = x1 - w * 0.2, x2 + w * 0.2, y1 - t * 0.3, y2 + t * 0.3
+                # People sit behind a table that is seen from the side.
+                x1, x2, y1, y2 = x1 - w * 0.2, x2 + w * 0.2, y1 - max(t * 0.3, w * 0.2), y2 + t * 0.3
                 poly = np.clip([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], 0, 1).round(4)
                 if any(geo.polygon_overlap(poly, p) > 0.5 for p in taken):
                     continue
@@ -483,9 +684,25 @@ class Engine:
         box = min(inside, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
         px = np.array(box) * np.tile([frame.shape[1], frame.shape[0]], 2)
         sig = signature(frame, px)
-        return None if sig is None else {"hist": sig.round(5).tolist(), "color": swatch(frame, px)}
+        if sig is None:
+            return None
+        crop = look.person_crop(frame, px)
+        seen = self.look(crop).round(4).tolist() if self.look and crop is not None else None
+        return {"hist": sig.round(5).tolist(), "color": swatch(frame, px), "look": seen}
 
     # -- output -----------------------------------------------------------
+    @staticmethod
+    def _blurred(frame, tracks):
+        frame = frame.copy()
+        h, w = frame.shape[:2]
+        for t in tracks:
+            x1, y1, x2, y2 = (np.array(t["box"]) * [w, h, w, h]).astype(int)
+            roi = frame[max(y1, 0):y1 + max((y2 - y1) // 4, 4), max(x1, 0):x2]
+            if roi.size:
+                small = cv2.resize(roi, (4, 3), interpolation=cv2.INTER_AREA)
+                roi[:] = cv2.resize(small, (roi.shape[1], roi.shape[0]))
+        return frame
+
     def jpeg(self, camera_id: int, width: int) -> bytes | None:
         with self.lock:
             cam = self.cameras.get(camera_id)
@@ -496,14 +713,7 @@ class Engine:
             if cam.shown is None:
                 return None
             frame, tracks = cam.shown    # blur needs boxes that belong to this very frame
-            frame = frame.copy()
-            h, w = frame.shape[:2]
-            for t in tracks:
-                x1, y1, x2, y2 = (np.array(t["box"]) * [w, h, w, h]).astype(int)
-                roi = frame[max(y1, 0):y1 + max((y2 - y1) // 4, 4), max(x1, 0):x2]
-                if roi.size:
-                    small = cv2.resize(roi, (4, 3), interpolation=cv2.INTER_AREA)
-                    roi[:] = cv2.resize(small, (roi.shape[1], roi.shape[0]))
+            frame = self._blurred(frame, tracks)
         if frame is None:
             return None
         if frame.shape[1] > width:
@@ -544,9 +754,11 @@ class Engine:
                     "fps": round(c.fps, 1) if now - c.ts < FRESH else 0, "ms": round(c.ms),
                     "hints": c.hints if c.source.status == "live" else [],
                     "tracks": c.shown[1] if c.shown and now - c.ts < FRESH else [],
+                    "dishes": c.plates if now - c.ts < FRESH else [],
                 } for cid, c in self.cameras.items()],
                 "alerts": self.store.all(
                     "SELECT * FROM alerts WHERE ack_at IS NULL ORDER BY ts DESC LIMIT 50"),
+                "moments": self.store.moments(30),
                 "model": {"name": self.settings["model"], "error": self.model_error,
                           "device": self.detector.provider if self.detector else None},
                 "delivery": self.notifier.errors,

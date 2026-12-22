@@ -1,4 +1,4 @@
-/** The simulated restaurant (same script as milex/demo.py). */
+/** The simulated restaurant (same script as tests/simulator.py). */
 export const TABLES = [[2.2, 2.2], [6, 2], [9.8, 2.2], [2.2, 5.8], [6, 6], [9.8, 5.8]]
 export const STARTS = [2, 18, 36, 52, 68, 112]
 export const GUESTS = [2, 3, 4, 2, 4, 2]

@@ -13,7 +13,9 @@ def merge_tables(views: list[dict[int, Observation]]) -> dict[int, Observation]:
             m = merged.setdefault(table_id, Observation())
             m.guests = max(m.guests, o.guests)
             m.staff = m.staff or o.staff
-            m.tableware = max(m.tableware, o.tableware)
+            m.writing = m.writing or o.writing
+            m.food = max(m.food or 0, o.food or 0) or None
+            m.drink = max(m.drink or 0, o.drink or 0) or None
     return merged
 
 

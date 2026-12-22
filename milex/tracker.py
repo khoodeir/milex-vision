@@ -24,10 +24,17 @@ class Track:
     history: deque = field(default_factory=lambda: deque(maxlen=60))
     uniform: float = 0.0
     uniform_n: int = 0
+    looks: int = 0            # how many times the second model looked at this person
+    odds: float = 0.0         # running log odds of being staff
+    looked: float = 0.0
+    seen: np.ndarray | None = None   # what they looked like last time
+    acts: deque = field(default_factory=lambda: deque(maxlen=4))   # (time, writing margin)
     roamer: bool = False
     guest_time: dict = field(default_factory=dict)
     stand_time: dict = field(default_factory=dict)
     table: int | None = None
+    at: int | None = None        # last table they stopped at, and since when
+    since: float = 0.0
     staff: bool = False
 
     @property
@@ -115,6 +122,8 @@ class Tracker:
             dt = max(ts - t.ts, 1e-3)
             new_center = (box[:2] + box[2:]) / 2
             t.velocity = 0.6 * t.velocity + 0.4 * (new_center - t.center) / dt
+            if iou_matrix(t.box[None], box[None])[0, 0] < 0.4:
+                t.looked = 0.0              # a jump: check soon that this is still the same person
             t.box, t.ts, t.score = box.copy(), ts, float(scores[idx[c]])
             t.hits += 1
             t.history.append((ts, t.center))

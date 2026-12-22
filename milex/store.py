@@ -28,6 +28,10 @@ CREATE INDEX IF NOT EXISTS sessions_time ON sessions(seated_at);
 CREATE TABLE IF NOT EXISTS alerts(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, type TEXT NOT NULL, table_id INTEGER,
   text TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 1, ack_at REAL);
+CREATE TABLE IF NOT EXISTS moments(
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, type TEXT NOT NULL, how TEXT, table_id INTEGER,
+  table_name TEXT NOT NULL, session_id INTEGER, verdict INTEGER, photo BLOB);
+CREATE INDEX IF NOT EXISTS moments_time ON moments(ts);
 """
 
 DEFAULTS = {
@@ -36,7 +40,7 @@ DEFAULTS = {
     "order_visit": 8, "serve_visit": 3, "serve_gap": 90,
     "order_late": 300, "food_late": 1500,
     "staff_colors": [], "staff_threshold": 0.8, "staff_behaviour": True,
-    "blur_heads": False, "floor_size": [12, 8],
+    "trust_visits": False, "photo_days": 14, "blur_heads": False, "floor_size": [12, 8],
     "telegram_token": "", "telegram_chat": "", "webhook_url": "",
 }
 
@@ -114,6 +118,22 @@ class Store:
     def open_sessions(self) -> list[dict]:
         return self.all("SELECT * FROM sessions WHERE left_at IS NULL")
 
+    # moments: what was seen, with the picture that proves it
+    def moments(self, limit=40, start=0.0) -> list[dict]:
+        return self.all(
+            "SELECT id, ts, type, how, table_id, table_name, session_id, verdict, photo IS NOT NULL AS photo"
+            " FROM moments WHERE ts>=? ORDER BY ts DESC, id DESC LIMIT ?", start, limit)
+
+    def forget_photos(self, now: float):
+        days = self.settings()["photo_days"]
+        self.run("UPDATE moments SET photo=NULL WHERE photo IS NOT NULL AND ts<?", now - days * 86400)
+
+    def reviewed(self, start: float, end: float) -> dict:
+        """How often the program was right, according to the people who checked it."""
+        rows = self.all("SELECT verdict FROM moments WHERE ts>=? AND ts<? AND verdict IS NOT NULL"
+                        " AND type NOT LIKE 'ask%'", start, end)
+        return {"checked": len(rows), "right": sum(r["verdict"] for r in rows)}
+
     # reports
     def report(self, start: float, end: float) -> dict:
         rows = self.all(
@@ -124,7 +144,8 @@ class Store:
             values = [v for v in values if v is not None]
             return sum(values) / len(values) if values else None
 
-        waits = lambda rs: mean([r["order_at"] - r["seated_at"] for r in rs if r["order_at"]])
+        waits = lambda rs: mean([r["order_at"] - r["seated_at"] for r in rs
+                                 if r["order_at"] and r["order_source"] != "food"])
         stays = lambda rs: mean([r["left_at"] - r["seated_at"] for r in rs if r["left_at"]])
         hours = [0] * 24
         by_table: dict[int, list] = {}
@@ -136,6 +157,7 @@ class Store:
             "guests": sum(r["guests_max"] for r in rows),
             "late": sum(r["late"] for r in rows),
             "untouched": sum(not r["corrected"] for r in rows) / len(rows) if rows else None,
+            **self.reviewed(start, end),
             "avg_wait": waits(rows),
             "avg_stay": stays(rows),
             "hours": hours,

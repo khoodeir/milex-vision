@@ -1,4 +1,4 @@
-"""Video sources: RTSP/HTTP cameras, USB webcams, video files, YouTube, simulator."""
+"""Video sources: RTSP/HTTP cameras, USB webcams, video files, YouTube."""
 
 from __future__ import annotations
 
@@ -14,8 +14,6 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
 
 import cv2  # noqa: E402
-
-KINDS = ("ip", "usb", "file", "youtube", "demo")
 
 BRANDS = {
     "hikvision": "/Streaming/Channels/{ch}0{s}",
@@ -63,6 +61,20 @@ def resolve_youtube(url: str) -> tuple[str, bool]:
     return info["url"], bool(info.get("is_live"))
 
 
+def grab(url: str) -> bytes | None:
+    """One small picture from a stream, to show the owner which camera this is."""
+    cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG,
+                           [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 8000])
+    try:
+        ok, frame = cap.read()
+        if not ok:
+            return None
+        h, w = frame.shape[:2]
+        return cv2.imencode(".jpg", cv2.resize(frame, (320, int(320 * h / w))))[1].tobytes()
+    finally:
+        cap.release()
+
+
 class Source:
     """Reads in its own thread and keeps only the newest frame, so we never lag behind."""
 
@@ -72,33 +84,32 @@ class Source:
         self.lock = threading.Lock()
         self.frame = None
         self.seq = 0
+        self.loops = 0           # how many times a recording started over
         self.ts = 0.0
-        self.detections = None   # only the simulator supplies its own
+        self._part = 0
         self._stop = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True, name=f"src-{kind}")
         self.thread.start()
 
     def latest(self):
         with self.lock:
-            return self.seq, self.ts, self.frame, self.detections
+            return self.seq, self.ts, self.frame
 
     def stop(self):
         self._stop.set()
 
-    def _publish(self, frame, detections=None):
+    def _publish(self, frame):
         h, w = frame.shape[:2]
         if max(h, w) > 1280:
             r = 1280 / max(h, w)
             frame = cv2.resize(frame, (int(w * r), int(h * r)), interpolation=cv2.INTER_AREA)
         with self.lock:
-            self.frame, self.detections = frame, detections
+            self.frame = frame
             self.ts = time.time()
             self.seq += 1
         self.status, self.error = "live", ""
 
     def _run(self):
-        if self.kind == "demo":
-            return self._run_demo()
         delay = 1.0
         while not self._stop.is_set():
             started = time.time()
@@ -125,9 +136,13 @@ class Source:
         if self.kind == "youtube":
             url, live = resolve_youtube(self.url)
             return cv2.VideoCapture(url, cv2.CAP_FFMPEG, limits), not live
-        if self.kind == "file" and not os.path.isfile(self.url):
-            raise FileNotFoundError("ملف الفيديو مش موجود")
-        return cv2.VideoCapture(self.url, cv2.CAP_FFMPEG, limits), self.kind == "file"
+        if self.kind == "file":
+            parts = self.url.split("|")          # several recordings play one after the other
+            path = parts[self._part % len(parts)]
+            if not os.path.isfile(path):
+                raise FileNotFoundError("ملف الفيديو مش موجود")
+            return cv2.VideoCapture(path, cv2.CAP_FFMPEG, limits), True
+        return cv2.VideoCapture(self.url, cv2.CAP_FFMPEG, limits), False
 
     def _capture(self):
         cap, recorded = self._open()
@@ -140,10 +155,10 @@ class Source:
             got = 0
             while not self._stop.is_set():
                 if not cap.grab():
-                    if recorded and got > 1:      # end of a recording: play it again
-                        got = 0
-                        if cap.set(cv2.CAP_PROP_POS_FRAMES, 0) and cap.grab():
-                            continue
+                    if recorded and got > 1:      # end of a recording: play the next, or start over
+                        got, self._part = 0, self._part + 1
+                        if self._part % len(self.url.split("|")) == 0:
+                            self.loops += 1
                         cap.release()
                         cap, recorded = self._open()
                         if cap.isOpened():
@@ -164,10 +179,3 @@ class Source:
                     self._publish(frame)
         finally:
             cap.release()
-
-    def _run_demo(self):
-        from .demo import Demo
-
-        demo = Demo(self.url)
-        while not self._stop.wait(0.12):
-            self._publish(*demo.render(time.time()))

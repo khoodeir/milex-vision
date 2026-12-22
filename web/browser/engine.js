@@ -59,7 +59,7 @@ const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1])
 const medianLow = list => [...list].sort((a, b) => a - b)[(list.length - 1) >> 1]
 
 // ------------------------------------------------------------------ tracking
-function iou(a, b) {
+export function iou(a, b) {
   const w = Math.min(a[2], b[2]) - Math.max(a[0], b[0]), h = Math.min(a[3], b[3]) - Math.max(a[1], b[1])
   if (w <= 0 || h <= 0) return 0
   return w * h / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - w * h)
@@ -67,7 +67,7 @@ function iou(a, b) {
 const mid = b => [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]
 class Track {
   constructor(id, det, ts) {
-    Object.assign(this, { id, box: det.box, ts, hits: 1, v: [0, 0], past: [[ts, mid(det.box)]], uniform: 0, seen: 0, guest: {}, stand: {}, table: null, staff: false, roamer: false })
+    Object.assign(this, { id, box: det.box, ts, hits: 1, v: [0, 0], past: [[ts, mid(det.box)]], uniform: 0, seen: 0, guest: {}, stand: {}, table: null, staff: false, roamer: false, first: ts, score: det.score, looks: 0, looked: 0, odds: 0, acts: [], emb: null, at: null, since: ts })
   }
   get height() { return this.box[3] - this.box[1] }
   speed() {
@@ -100,7 +100,8 @@ export class Tracker {
       used.add(t).add(d)
       const dt = Math.max(ts - t.ts, 1e-3), a = mid(t.box), b = mid(d.box)
       t.v = t.v.map((v, i) => .6 * v + .4 * (b[i] - a[i]) / dt)
-      t.box = d.box; t.ts = ts; t.hits++; t.isStaff = d.staff
+      if (iou(t.box, d.box) < .4) t.looked = 0                       // a jump: check it is still the same person
+      t.box = d.box; t.ts = ts; t.score = d.score; t.hits++; t.isStaff = d.staff
       t.past.push([ts, b]); if (t.past.length > 60) t.past.shift()
     }
     return [tracks.filter(t => !used.has(t)), dets.filter(d => !used.has(d))]
@@ -123,12 +124,63 @@ export function signature(px) {
 }
 export const similarity = (a, b) => a.reduce((s, v, i) => s + Math.sqrt(v * b[i]), 0)
 
+// ------------------------------------------------------------------ a closer look (milex/look.py)
+let prompts = null
+export const usePrompts = buffer => { const a = new Float32Array(buffer); prompts = Array.from({ length: a.length / 768 }, (_, i) => a.subarray(i * 768, i * 768 + 768)) }
+const dot = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s }
+const best = (emb, from, to) => { let m = -1; for (let i = from; i < to; i++) m = Math.max(m, dot(prompts[i], emb)); return m }
+const clip = (v, a, b) => Math.min(b, Math.max(a, v))
+export const WRITING = .03
+export const staffOdds = e => clip((best(e, 0, 6) - best(e, 6, 13)) / .012, -3, 3)
+export const writingMargin = e => best(e, 13, 17) - best(e, 17, 25)
+export function dishKind(e) {
+  const [a, b] = [['food', best(e, 25, 29)], ['drink', best(e, 29, 33)], ['', best(e, 33, 41)]].sort((p, q) => q[1] - p[1])
+  return a[1] - b[1] >= .012 ? a[0] : ''
+}
+export function taughtOdds(e, examples) {
+  const like = guest => Math.max(-1, ...examples.filter(x => x.look && !!x.guest === guest).map(x => dot(x.look, e))), mine = like(false), theirs = like(true)
+  if (mine > -1 && theirs > -1) return clip((mine - theirs) / .03, -3, 3)
+  return mine > -1 ? clip((mine - .77) / .03, -1.5, 3) : theirs > -1 ? clip((.83 - theirs) / .03, -3, 0) : 0
+}
+
+// ------------------------------------------------------------------ dishes (milex/dishes.py)
+export class Dishes {
+  items = []
+  update(ts, boxes, visit) {
+    this.items = this.items.filter(d => ts - d.last < (d.placed ? 120 : 3))
+    const used = new Set()
+    for (const box of boxes) {
+      const c = mid(box), size = Math.hypot(box[2] - box[0], box[3] - box[1])
+      const d = this.items.filter(d => !used.has(d)).sort((a, b) => dist(a.at, c) - dist(b.at, c))[0]
+      if (d && dist(d.at, c) < .45 * Math.max(size, d.size)) {
+        Object.assign(d, { at: d.at.map((v, i) => .85 * v + .15 * c[i]), size: .8 * d.size + .2 * size, box, last: ts, hits: d.hits + 1 })
+        d.placed = d.hits >= 3 && ts - d.first >= 2
+        used.add(d)
+      } else {
+        const n = { at: c, size, box, first: ts, last: ts, hits: 1, looks: 0, looked: 0, votes: [], kind: '', placed: false, old: true, checked: false }
+        this.items.push(n); used.add(n)
+      }
+    }
+    // No waiter around: a guest moved it. The waiter may be recognised only after the plate is down.
+    if (visit) for (const d of this.items) if (d.old && !d.checked && visit[0] - 1 <= d.first && d.first <= visit[1] + 6) d.old = false
+  }
+  unsure(ts) { return this.items.filter(d => d.placed && !d.old && !d.checked && (d.kind || d.looks < 4 && d.last === ts && ts - d.looked >= .6)).sort((a, b) => a.looks - b.looks)[0] }
+  arrived(kind) { return this.items.filter(d => d.kind === kind && d.checked && !d.old).sort((a, b) => b.first - a.first)[0] }
+}
+export function vote(d, kind, ts) {
+  d.looks++; d.looked = ts
+  if (kind) d.votes.push(kind)
+  for (const k of ['food', 'drink']) if (d.votes.filter(v => v === k).length >= 2) d.kind = k
+}
+/** The same spot before the waiter came. Food that was there already did not arrive now. */
+export function compare(d, before) { d.checked = true; if (before === d.kind) d.old = true }
+
 // ------------------------------------------------------------------ one table
 export class Table {
   constructor(id) { this.id = id; this.ts = null; this.reset() }
   reset() {
     Object.assign(this, { phase: 'empty', seated_at: null, order_at: null, served_at: null, order_source: null, guests: 0, guests_max: 0,
-      last_seen: null, late: 0, foodLate: false, counts: [], candidate: null, absent: 0, visit: 0, gap: 0, used: false, wareBase: 0, wareTime: 0 })
+      last_seen: null, late: 0, foodLate: false, counts: [], candidate: null, absent: 0, visit: 0, gap: 0, used: false, wrote: 0, drinkAt: null, denied: 0 })
   }
   update(ts, seen, r) {
     const step = this.ts == null ? 0 : Math.min(Math.max(ts - this.ts, 0), 2)
@@ -137,15 +189,22 @@ export class Table {
     const events = []
     if (seen.guests) { this.last_seen = ts; this.absent = 0; this.count(ts, seen.guests) }
     else if ((this.absent += step) >= r.empty_confirm) return [this.close()]
-    if (seen.staff) { this.visit += step; this.gap = 0 }
-    else if ((this.gap += step) > 5) { this.visit = 0; this.used = false }
+    let ended = 0                                  // length of a visit that just ended unexplained
+    if (seen.staff) { this.visit += step; this.wrote += seen.writing ? step : 0; this.gap = 0 }
+    else if ((this.gap += step) > 5) { ended = this.used ? 0 : this.visit; this.visit = this.wrote = 0; this.used = false }
     if (this.phase === 'waiting') {
-      this.wareBase = Math.max(this.wareBase, seen.ware)
-      if (this.visit >= r.order_visit && !this.used) events.push(this.ordered(ts, 'camera'))
-    } else if (this.phase === 'ordered') {
-      this.wareTime = seen.ware >= this.wareBase + 2 ? this.wareTime + step : 0
-      if (ts - this.order_at >= r.serve_gap && this.visit >= r.serve_visit && !this.used || this.wareTime >= 10) events.push(this.served(ts))
+      if (this.wrote >= 2.5 && !this.used) events.push(this.ordered(ts, 'writing'))
+      else if (this.visit >= r.order_visit && !this.used && r.trust_visits) events.push(this.ordered(ts, 'visit'))
+      else if (ended >= r.order_visit) events.push({ type: 'ask_order', table: this.id, at: ts })
     }
+    if (seen.food && (this.phase === 'waiting' || this.phase === 'ordered') && seen.food > Math.max(this.order_at ?? this.seated_at, this.denied)) {
+      if (this.phase === 'waiting') events.push(this.ordered(seen.food, 'food'))      // food proves an order we did not see
+      events.push(this.served(seen.food, 'food'))
+    } else if (this.phase === 'ordered' && ts - this.order_at >= r.serve_gap) {
+      if (this.visit >= r.serve_visit && !this.used && r.trust_visits) events.push(this.served(ts, 'visit'))
+      else if (ended >= r.serve_visit) events.push({ type: 'ask_food', table: this.id, at: ts })
+    }
+    if (seen.drink && seen.drink > Math.max(this.seated_at, (this.drinkAt ?? -60) + 60)) { this.drinkAt = seen.drink; events.push({ type: 'drinks', table: this.id, at: seen.drink, how: 'drink' }) }
     if (this.phase === 'waiting' && r.order_late) {
       const waited = ts - this.seated_at, level = Math.min(Math.floor(waited / r.order_late), 2)
       if (level > this.late) { this.late = level; events.push({ type: 'order_late', table: this.id, waited, level }) }
@@ -163,9 +222,9 @@ export class Table {
     this.last_seen = ts
     this.count(ts, seen.guests)
     if (ts - this.candidate < r.seat_confirm) return []
-    Object.assign(this, { phase: 'waiting', seated_at: this.candidate, wareBase: seen.ware, visit: 0, used: false })
+    Object.assign(this, { phase: 'waiting', seated_at: this.candidate, visit: 0, used: false, wrote: 0 })
     this.guests_max = Math.max(this.guests_max, this.guests)
-    return [{ type: 'seated', table: this.id }]
+    return [{ type: 'seated', table: this.id, at: this.seated_at }]
   }
   count(ts, n) {
     this.counts.push([ts, n])
@@ -173,16 +232,17 @@ export class Table {
     this.guests = medianLow(this.counts.map(c => c[1]))
     if (ts - this.counts[0][0] >= 4) this.guests_max = Math.max(this.guests_max, this.guests)
   }
-  ordered(ts, source = 'manual') { Object.assign(this, { phase: 'ordered', order_at: ts, order_source: source, used: true, wareTime: 0 }); return { type: 'ordered', table: this.id } }
-  served(ts) { Object.assign(this, { phase: 'eating', served_at: ts, used: true }); return { type: 'served', table: this.id } }
-  undo() { Object.assign(this, { phase: 'waiting', order_at: null, served_at: null, order_source: null, used: true, foodLate: false }); return { type: 'reopened', table: this.id } }
+  ordered(ts, source = 'manual') { Object.assign(this, { phase: 'ordered', order_at: ts, order_source: source, used: true }); return { type: 'ordered', table: this.id, at: ts, how: source } }
+  served(ts, source = 'manual') { Object.assign(this, { phase: 'eating', served_at: ts, used: true }); return { type: 'served', table: this.id, at: ts, how: source } }
+  undo() { Object.assign(this, { phase: 'waiting', order_at: null, served_at: null, order_source: null, used: true, foodLate: false, denied: this.ts || 0 }); return { type: 'reopened', table: this.id } }
+  unserve() { Object.assign(this, { phase: 'ordered', served_at: null, used: true, denied: this.ts || 0 }); return { type: 'unserved', table: this.id } }
   close() { const e = { type: 'left', table: this.id, at: this.last_seen, guests_max: this.guests_max }; this.reset(); return e }
 }
 
 // ------------------------------------------------------------------ everything together
 export const DEFAULTS = {
   model: 'auto', seat_confirm: 10, empty_confirm: 45, order_visit: 8, serve_visit: 3, serve_gap: 90, order_late: 300, food_late: 1500,
-  staff_colors: [], staff_threshold: .8, staff_behaviour: true, blur_heads: false, floor_size: [12, 8],
+  staff_colors: [], staff_threshold: .8, staff_behaviour: true, trust_visits: false, photo_days: 14, blur_heads: false, floor_size: [12, 8],
   telegram_token: false, telegram_chat: '', webhook_url: false,
 }
 const minutes = s => { const n = Math.floor(s / 60); return n < 1 ? `${Math.floor(s)} ثانية` : n === 1 ? 'دقيقة' : n === 2 ? 'دقيقتين' : n <= 10 ? `${n} دقايق` : `${n} دقيقة` }
@@ -190,11 +250,11 @@ const minutes = s => { const n = Math.floor(s / 60); return n < 1 ? `${Math.floo
 export class Engine {
   constructor(settings = {}) {
     this.settings = { ...DEFAULTS, ...settings }
-    Object.assign(this, { cams: [], tables: [], zones: [], fsm: new Map(), sessions: [], alerts: [], open: new Map(), people: [], recent: [], ids: 1, now: 0, blind: new Set() })
+    Object.assign(this, { cams: [], tables: [], zones: [], fsm: new Map(), sessions: [], alerts: [], open: new Map(), people: [], recent: [], moments: [], visits: new Map(), looking: false, ids: 1, now: 0, blind: new Set() })
   }
   id() { return this.ids++ }
   addCamera(cfg) {
-    const cam = { id: this.id(), enabled: true, calibration: null, ...cfg, tracker: new Tracker(), ts: 0, fps: 0, ms: 0, observed: new Map(), loose: [], tracks: [], hits: [], frames: 0, status: 'connecting', error: '' }
+    const cam = { id: this.id(), enabled: true, calibration: null, ...cfg, tracker: new Tracker(), ts: 0, fps: 0, ms: 0, observed: new Map(), dishes: new Map(), plates: [], loose: [], tracks: [], hits: [], frames: 0, status: 'connecting', error: '' }
     cam.matrix = homography(cam.calibration)
     this.cams.push(cam)
     return cam
@@ -224,7 +284,7 @@ export class Engine {
     const tracks = cam.tracker.update(dets.filter(d => d.kind === 'person'), ts)
     for (const t of tracks) {
       const sig = dets.find(d => d.box === t.box)?.sig
-      const hit = t.isStaff ?? (sig && this.settings.staff_colors.some(c => similarity(sig, c.hist) >= this.settings.staff_threshold))
+      const hit = t.isStaff ?? (sig && this.settings.staff_colors.some(c => !c.guest && similarity(sig, c.hist) >= this.settings.staff_threshold))
       if (hit != null) { t.uniform = t.seen++ ? .8 * t.uniform + .2 * hit : +hit }
       t.table = this.bestZone(cam, t, zones, [w, h])
     }
@@ -236,11 +296,30 @@ export class Engine {
       const book = t.staff ? t.stand : t.guest
       book[t.table] = (book[t.table] || 0) + step
     }
-    cam.observed = new Map(zones.map(([id]) => [id, { guests: 0, staff: false, ware: 0 }]))
-    for (const t of tracks) if (t.table != null) { const o = cam.observed.get(t.table); t.staff ? o.staff = true : o.guests++ }
-    for (const d of dets) if (d.kind === 'ware') { const z = zones.find(z => inside(mid(d.box), z[1])); if (z) cam.observed.get(z[0]).ware++ }
+    for (const t of tracks) if (t.at !== t.table) { t.at = t.table; t.since = ts }
+    if (!cam.past?.length || ts - cam.past.at(-1)[0] >= 2) cam.past = [...cam.past || [], [ts, cam.snap?.()]].slice(-4)      // to look back before a visit
+    cam.observed = new Map(zones.map(([id]) => [id, { guests: 0, staff: false, writing: false, food: null, drink: null }]))
+    for (const t of tracks) if (t.table != null) {
+      const o = cam.observed.get(t.table)
+      if (!t.staff) { if (!this.looking || t.looks >= 2 || ts - t.first > 8) o.guests++; continue }     // do not count a stranger yet
+      o.staff = true
+      const v = this.visits.get(t.table), fresh = !v || ts - v[1] >= 15
+      this.visits.set(t.table, [fresh ? Math.max(t.since, ts - 10) : v[0], ts])
+      if (fresh) for (const c of this.cams) if (this.zonesOf(c).some(z => z.table_id === t.table)) (c.before ||= new Map()).set(t.table, c.past?.[0]?.[1])
+      const acts = t.acts.filter(a => ts - a[0] < 4.5)
+      if (acts.length >= 2 && acts.reduce((n, a) => n + a[1], 0) / acts.length >= WRITING) o.writing = true
+    }
+    const ware = dets.filter(d => d.kind === 'ware' && d.score >= .3).map(d => d.box)
+    for (const [id, poly] of zones) {
+      if (!cam.dishes.has(id)) cam.dishes.set(id, new Dishes())
+      const dishes = cam.dishes.get(id), o = cam.observed.get(id)
+      dishes.update(ts, ware.filter(b => inside(mid(b), poly)), this.visits.get(id))
+      o.food = dishes.arrived('food')?.first ?? null; o.drink = dishes.arrived('drink')?.first ?? null
+    }
+    cam.size = [w, h]
+    cam.plates = [...cam.dishes.values()].flatMap(d => d.items).filter(d => d.kind && ts - d.last < 2).map(d => ({ kind: d.kind, box: [d.box[0] / w, d.box[1] / h, d.box[2] / w, d.box[3] / h] }))
     cam.loose = tracks.filter(t => t.table == null || t.staff).map(t => ({ staff: t.staff, at: cam.matrix && toFloor(cam.matrix, [(t.box[0] + t.box[2]) / 2 / w, t.box[3] / h]) }))
-    cam.tracks = tracks.map(t => ({ box: [t.box[0] / w, t.box[1] / h, t.box[2] / w, t.box[3] / h], staff: t.staff, table: t.table }))
+    cam.tracks = tracks.map(t => ({ box: [t.box[0] / w, t.box[1] / h, t.box[2] / w, t.box[3] / h], staff: t.staff, known: t.looks >= 2 || !this.looking, table: t.table, writing: t.staff && t.table != null && cam.observed.get(t.table).writing }))
     cam.frames++
     for (const d of dets) if (d.kind === 'table') {
       const box = d.box.map((v, i) => v / (i % 2 ? h : w)), old = cam.hits.find(x => iou(x.box, box) > .5)
@@ -248,7 +327,7 @@ export class Engine {
     }
   }
   bestZone(cam, t, zones, [w, h]) {
-    const likely = t.roamer || t.uniform > .6
+    const likely = t.roamer || t.uniform > .6 || t.looks >= 2 && t.odds > .3
     const good = zones.map(z => [overlap(t.box, likely ? scale(z[1], 1.25) : z[1]), z]).filter(([s]) => s >= (likely ? .2 : .35))
     if (!good.length) return null
     if (likely && cam.matrix) {
@@ -258,15 +337,50 @@ export class Engine {
     }
     return good.sort((a, b) => b[0] - a[0])[0][1][0]
   }
+  /** The one person or dish worth a closer look now: { box, dish, apply }. */
+  closerLook(cam) {
+    const ts = cam.ts, tracks = cam.tracker.tracks.filter(t => t.ts === ts && (t.hits >= 3 || t.score > .6))
+    for (const [id, dishes] of cam.dishes) {
+      const d = dishes.unsure(ts)
+      if (d?.kind && !cam.before?.get(id)) { compare(d, d.kind); continue }      // nothing to compare with: do not claim it was served
+      if (d) { const [x, y] = mid(d.box), r = Math.max(d.box[2] - d.box[0], d.box[3] - d.box[1]) * .8 + 8; return { box: [x - r, y - r, x + r, y + r], of: d.box, dish: true, ...d.kind ? { compare: true, from: cam.before?.get(id), apply: e => compare(d, e ? dishKind(e) : '') } : { apply: e => vote(d, dishKind(e), ts) } } }
+    }
+    const urgency = t => {
+      if (!t.looks || !t.looked) return 100
+      let every = t.looks >= 4 && Math.abs(t.odds) > 1.2 ? 15 : .6
+      if (t.staff && t.table != null) every = this.fsm.get(t.table)?.phase === 'waiting' ? .4 : 1.5
+      return (ts - t.looked) / every
+    }
+    const area = b => (b[2] - b[0]) * (b[3] - b[1])
+    const hidden = t => tracks.some(o => {      // somebody in front: we would describe the wrong person
+      const w = Math.min(t.box[2], o.box[2]) - Math.max(t.box[0], o.box[0]), h = Math.min(t.box[3], o.box[3]) - Math.max(t.box[1], o.box[1])
+      return o !== t && o.box[3] > t.box[3] && w > 0 && h > 0 && w * h > .5 * area(t.box)
+    })
+    const t = tracks.filter(t => urgency(t) >= 1 && !hidden(t) && Math.min(t.box[2] - t.box[0], t.box[3] - t.box[1]) >= 12).sort((a, b) => urgency(b) - urgency(a))[0]
+    return t && { box: t.box, of: t.box, apply: e => {
+      if (t.emb && dot(t.emb, e) < .78) Object.assign(t, { looks: 0, odds: 0, staff: false, guest: {}, stand: {}, acts: [] })     // slid onto somebody else
+      t.emb = e
+      const writing = writingMargin(e), odds = staffOdds(e) + taughtOdds(e, this.settings.staff_colors) + (writing >= WRITING)
+      t.looks++; t.looked = ts
+      t.odds += (clip(odds, -4, 4) - t.odds) / Math.min(t.looks, 4)
+      t.acts = [...t.acts, [ts, writing]].slice(-4)
+    } }
+  }
+  /** A recording began again: its guests are not the same visit any more. */
+  startOver(cam) {
+    cam.tracker = new Tracker(); cam.dishes = new Map(); cam.past = []; cam.before = new Map()
+    for (const z of this.zonesOf(cam)) { this.visits.delete(z.table_id); const f = this.fsm.get(z.table_id); if (f.phase !== 'empty') this.handle(f.close()) }
+  }
   isStaff(cam, t, seated, ts) {
     const id = t.table
     if (id != null && (t.stand[id] || 0) + (t.guest[id] || 0) > 180) return false
-    if (t.isStaff != null || this.settings.staff_colors.length) return t.seen >= 3 && t.uniform > .6
+    const f = this.fsm.get(id), taught = this.settings.staff_colors.some(c => !c.guest)
+    const upright = !!f && f.phase !== 'empty' && ts - f.seated_at > 5 && (t.guest[id] || 0) < 10 && seated[id] > 0 &&
+      t.height >= 1.2 * seated[id] && t.height >= 1.9 * (t.box[2] - t.box[0])
+    if (t.isStaff == null && this.looking) return t.looks >= 2 && t.odds + .7 * upright + (taught && t.seen >= 3 ? 1.5 * (2 * t.uniform - 1) : 0) > (t.staff ? 0 : .4)
+    if (t.isStaff != null || taught) return t.seen >= 3 && t.uniform > .6
     if (!this.settings.staff_behaviour) return false
     if (t.roamer) return true
-    const f = this.fsm.get(id)
-    const upright = !!f && f.phase !== 'empty' && ts - f.seated_at > 15 && (t.guest[id] || 0) < 10 && seated[id] > 0 &&
-      t.height >= 1.2 * seated[id] && t.height >= 1.9 * (t.box[2] - t.box[0])
     if (upright && Object.values(t.stand).filter(v => v >= 3).length >= 3) t.roamer = true
     return upright
   }
@@ -275,8 +389,8 @@ export class Engine {
     this.now = now
     const fresh = this.cams.filter(c => c.enabled && now - c.ts < 8), merged = new Map()
     for (const c of fresh) for (const [id, o] of c.observed) {      // same table, many cameras: best view, never the sum
-      const m = merged.get(id) || { guests: 0, staff: false, ware: 0 }
-      merged.set(id, { guests: Math.max(m.guests, o.guests), staff: m.staff || o.staff, ware: Math.max(m.ware, o.ware) })
+      const m = merged.get(id) || { guests: 0, staff: false, writing: false, food: 0, drink: 0 }
+      merged.set(id, { guests: Math.max(m.guests, o.guests), staff: m.staff || o.staff, writing: m.writing || o.writing, food: Math.max(m.food, o.food || 0), drink: Math.max(m.drink, o.drink || 0) })
     }
     this.blind = new Set(this.tables.map(t => t.id).filter(id => !merged.has(id)))
     for (const [id, o] of merged) for (const e of this.fsm.get(id)?.update(now, o, this.settings) || []) this.handle(e, now)
@@ -311,20 +425,40 @@ export class Engine {
 
   handle(e, now = this.now) {
     const f = this.fsm.get(e.table), info = this.tables.find(t => t.id === e.table), s = this.open.get(e.table)
+    const over = () => { this.moments = this.moments.filter(m => m.visit !== s || !m.type.startsWith('ask') || m.verdict != null) }     // answered by now
     const settle = type => this.alerts.forEach(a => { if (!a.ack_at && a.table_id === e.table && (!type || a.type === type)) a.ack_at = now })
     if (e.type === 'seated') {
       const row = { table_id: e.table, table_name: info.name, seated_at: f.seated_at, order_at: null, order_source: null, served_at: null, left_at: null, guests_max: f.guests_max, late: 0, corrected: 0 }
       this.sessions.push(row); this.open.set(e.table, row)
-    } else if (e.type === 'ordered') { Object.assign(s, { order_at: f.order_at, order_source: f.order_source }); settle('order_late') }
-    else if (e.type === 'served') { s.served_at = f.served_at; settle('food_late') }
+    } else if (e.type === 'ordered') { over(); Object.assign(s, { order_at: f.order_at, order_source: f.order_source }); settle('order_late') }
+    else if (e.type === 'served') { over(); s.served_at = f.served_at; settle('food_late') }
+    else if (e.type === 'unserved') s.served_at = null
     else if (e.type === 'reopened') Object.assign(s, { order_at: null, order_source: null, served_at: null })
-    else if (e.type === 'left') { Object.assign(s, { left_at: e.at, guests_max: e.guests_max }); this.open.delete(e.table); settle() }
-    else {
+    else if (e.type === 'left') { over(); Object.assign(s, { left_at: e.at, guests_max: e.guests_max }); this.open.delete(e.table); settle() }
+    else if (e.type.endsWith('_late')) {
       s.late = 1; settle(e.type)
       const waited = minutes(e.waited)
       this.alerts.unshift({ id: this.id(), ts: now, type: e.type, table_id: e.table, level: e.level, ack_at: null,
         text: e.type === 'order_late' ? `ترابيزة ${info.name} مستنية حد ياخد طلبها من ${waited}` : `ترابيزة ${info.name} طلبت من ${waited} والأكل لسه ماوصلش` })
     }
+    if (['seated', 'ordered', 'served', 'drinks', 'left', 'ask_order', 'ask_food'].includes(e.type)) {
+      const m = { id: this.id(), ts: e.at || now, type: e.type, how: e.how || null, table_id: e.table, table_name: info?.name, verdict: null, visit: this.open.get(e.table) || s }
+      m.src = this.settings.photo_days ? this.photo?.(e.table, e.type) : null
+      m.photo = !!m.src
+      this.moments = [m, ...this.moments].slice(0, 120)
+    }
+  }
+  /** Someone confirms or rejects what we saw. A rejected reading is undone. */
+  answer(id, right) {
+    const m = this.moments.find(m => m.id === id)
+    if (!m) return false
+    m.verdict = +right
+    const f = this.fsm.get(m.table_id)
+    if (!f || this.open.get(m.table_id) !== m.visit) return true
+    const p = f.phase, e = m.type === 'ask_order' && right && p === 'waiting' ? f.ordered(m.ts) : m.type === 'ask_food' && right && p === 'ordered' ? f.served(m.ts)
+      : m.type === 'ordered' && !right && (p === 'ordered' || p === 'eating') ? f.undo() : m.type === 'served' && !right && p === 'eating' ? f.unserve() : null
+    if (e) { if (!m.type.startsWith('ask')) m.visit.corrected = 1; this.handle({ ...e, how: 'answer' }) }
+    return true
   }
   act(id, action) {
     const f = this.fsm.get(id), p = f?.phase
@@ -346,8 +480,8 @@ export class Engine {
     const taken = this.zonesOf(cam).map(z => z.polygon), out = [], c = v => Math.min(1, Math.max(0, v))
     for (const { box: [x1, y1, x2, y2], n } of [...cam.hits].sort((a, b) => b.n - a.n)) {
       if (n < Math.max(3, cam.frames * .2)) continue
-      const w = (x2 - x1) * .2, h = (y2 - y1) * .3
-      const polygon = [[x1 - w, y1 - h], [x2 + w, y1 - h], [x2 + w, y2 + h], [x1 - w, y2 + h]].map(p => p.map(c))
+      const w = (x2 - x1) * .2, h = (y2 - y1) * .3, up = Math.max(h, w)      // people sit behind a table seen from the side
+      const polygon = [[x1 - w, y1 - up], [x2 + w, y1 - up], [x2 + w, y2 + h], [x1 - w, y2 + h]].map(p => p.map(c))
       if (taken.some(t => sharedArea(polygon, t) > .5)) continue
       taken.push(polygon); out.push({ polygon, table_id: this.matchTable(cam, polygon) })
     }
@@ -365,17 +499,19 @@ export class Engine {
       now: this.now, tables, people: this.people, delivery: {}, model: { error: this.modelError || '' },
       kpi: { tables: tables.length, busy, free: tables.length - busy, waiting: tables.filter(t => t.phase === 'waiting').length,
         guests: Math.max(medianLow(r.map(v => v[0])), tables.reduce((a, t) => a + t.guests, 0)), staff: medianLow(r.map(v => v[1])) },
-      cameras: this.cams.filter(c => c.enabled).map(c => ({ id: c.id, name: c.name, area: c.area, status: c.status, error: c.error, fps: +c.fps.toFixed(1), ms: Math.round(c.ms), hints: c.hints || [], tracks: this.now - c.ts < 8 ? c.tracks : [] })),
+      cameras: this.cams.filter(c => c.enabled).map(c => ({ id: c.id, name: c.name, area: c.area, status: c.status, error: c.error, fps: +c.fps.toFixed(1), ms: Math.round(c.ms), hints: c.hints || [], tracks: this.now - c.ts < 8 ? c.tracks : [], dishes: this.now - c.ts < 8 ? c.plates : [] })),
+      moments: this.moments.slice(0, 30).map(({ visit, ...m }) => m),
       alerts: this.alerts.filter(a => !a.ack_at),
     }
   }
   report(start, end) {
     const rows = this.sessions.filter(s => s.seated_at >= start && s.seated_at < end), hours = Array(24).fill(0), by = new Map()
     const avg = v => v.length ? v.reduce((a, b) => a + b, 0) / v.length : null
-    const wait = rs => avg(rs.filter(r => r.order_at).map(r => r.order_at - r.seated_at)), stay = rs => avg(rs.filter(r => r.left_at).map(r => r.left_at - r.seated_at))
+    const wait = rs => avg(rs.filter(r => r.order_at && r.order_source !== 'food').map(r => r.order_at - r.seated_at)), stay = rs => avg(rs.filter(r => r.left_at).map(r => r.left_at - r.seated_at))
     for (const r of rows) { hours[new Date(r.seated_at * 1000).getHours()]++; by.set(r.table_name, [...(by.get(r.table_name) || []), r]) }
     const sum = (rs, k) => rs.reduce((a, r) => a + r[k], 0)
-    return { sessions: rows.length, guests: sum(rows, 'guests_max'), late: sum(rows, 'late'), untouched: rows.length ? rows.filter(r => !r.corrected).length / rows.length : null, avg_wait: wait(rows), avg_stay: stay(rows), hours,
+    const judged = this.moments.filter(m => m.ts >= start && m.ts < end && m.verdict != null && !m.type.startsWith('ask'))
+    return { checked: judged.length, right: sum(judged, 'verdict'), sessions: rows.length, guests: sum(rows, 'guests_max'), late: sum(rows, 'late'), untouched: rows.length ? rows.filter(r => !r.corrected).length / rows.length : null, avg_wait: wait(rows), avg_stay: stay(rows), hours,
       tables: [...by].sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true })).map(([name, rs]) => ({ name, sessions: rs.length, avg_wait: wait(rs), avg_stay: stay(rs), late: sum(rs, 'late') })) }
   }
 }

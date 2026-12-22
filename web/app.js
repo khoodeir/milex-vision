@@ -73,18 +73,12 @@ function connect() {
 }
 function banner() {
   const out = []
-  const demo = 'مطعم تجريبي بمحاكاة وأوقات قصيرة، مش بيانات حقيقية.'
-  if (config.demo) out.push(`<div class="note"><span>${demo}</span>${web ? '<button class="btn primary" data-try>جرّبه على فيديو بتاعك</button>' : ''}</div>`)
-  else if (web) out.push('<div class="note"><span>الفيديو بيتحلل على جهازك ومابيترفعش. لو قفلت الصفحة هتبدأ من جديد.</span><button class="btn" data-demo>ارجع للمطعم التجريبي</button></div>')
+  if (web && state.ai?.state === 'failed') out.push('<div class="banner bad">الذكاء الاصطناعي ماحمّلش. راجع الإنترنت وحدّث الصفحة.</div>')
   if (state.model.error) out.push(`<div class="banner bad">${esc(state.model.error)}</div>`)
   for (const [k, v] of Object.entries(state.delivery || {}))
     if (v) out.push(`<div class="banner bad">آخر تنبيه ماوصلش على ${esc(k)} (${esc(v)})</div>`)
   paint($('#banner'), out.join(''))
 }
-$('#banner').onclick = run(async e => {
-  if (e.target.closest('[data-try]')) addCamera()
-  if (e.target.closest('[data-demo]')) { await api('demo', 'POST'); await refresh(); known = null; location.hash = 'hall'; go() }
-})
 function watchAlerts() {
   const ids = new Set(state.alerts.map(a => a.id))
   if (known) for (const a of state.alerts) if (!known.has(a.id)) {
@@ -147,31 +141,81 @@ async function openTable(id) {
   tickClocks()
   d.showModal()
 }
+// ---------------------------------------------------------------- what was seen
+const HOW = { writing: 'شوفناه بيكتب الطلب', visit: 'وقف عند الترابيزة', food: 'اتأكد من الأكل اللي نزل', manual: 'اتسجل يدوي', answer: 'انت أكدته' }
+const SAW = {
+  seated: () => 'ناس قعدت', left: () => 'مشيوا', drinks: () => 'المشروبات نزلت',
+  ordered: m => m.how === 'writing' ? 'الويتر كتب الطلب' : 'الطلب اتاخد', served: () => 'الأكل نزل على الترابيزة',
+  ask_order: () => 'الويتر وقف عندهم ومشوفناهوش بيكتب. أخد الطلب؟', ask_food: () => 'الويتر راح لهم ومشوفناش أكل. الأكل نزل؟',
+}
+const photoOf = m => web ? m.src : `/api/moments/${m.id}.jpg`
+/** One line of evidence: the picture, what we concluded from it, and a way to say it is wrong. */
+function moment(m) {
+  const ask = m.type.startsWith('ask'), open = m.verdict == null, sure = ['ordered', 'served'].includes(m.type) && !['manual', 'answer'].includes(m.how)
+  return `<li class="${ask && open ? 'ask' : ''}">${m.photo ? `<button class="shot" data-shot="${m.id}" aria-label="كبّر الصورة"><img src="${photoOf(m)}" alt="" loading="lazy"></button>` : '<span class="shot"></span>'}
+    <div><b>${SAW[m.type](m)}</b><span class="muted">ترابيزة ${esc(m.table_name)}، ${time(m.ts)}${m.type === 'ordered' && m.how !== 'writing' && HOW[m.how] ? `، ${HOW[m.how]}` : ''}</span>
+    ${ask && open ? `<span class="row"><button class="btn" data-judge="yes" data-id="${m.id}">أيوه</button><button class="btn" data-judge="no" data-id="${m.id}">لأ</button></span>`
+      : sure ? open ? `<span class="row judge"><button data-judge="yes" data-id="${m.id}">صح</button><button data-judge="no" data-id="${m.id}">غلط</button></span>` : `<span class="muted">${m.verdict ? 'أكدتها' : 'صححتها'}</span>` : ''}</div></li>`
+}
+function showShot(id) {
+  const m = state.moments.find(m => m.id === id), d = $('#dialog')
+  if (!m) return
+  d.oncancel = null
+  d.innerHTML = `<div class="form"><h2>${SAW[m.type](m)}</h2><img class="proof" src="${photoOf(m)}" alt="صورة اللحظة"><p class="muted">ترابيزة ${esc(m.table_name)}، ${time(m.ts)}. ${HOW[m.how] || ''}</p><div><button class="btn" data-x>قفل</button></div></div>`
+  $('[data-x]', d).onclick = () => d.close()
+  d.showModal()
+}
+async function judge(b) { await api(`moments/${b.dataset.id}/${b.dataset.judge}`, 'POST'); if (b.dataset.judge === 'no') toast('اتصلحت، والقراءة رجعت') }
+
 const FILTERS = [['all', 'الكل', () => true], ['waiting', 'مستنية طلب', t => t.phase === 'waiting'],
   ['busy', 'مشغولة', t => t.phase !== 'empty'], ['free', 'فاضية', t => t.phase === 'empty']]
 function hall() {
-  let filter = 'all', scene = null, left = false
-  page.innerHTML = `<section class="floor3d"><h1 class="sr">الصالة</h1><div class="world" id="world"></div>
-      <ul class="alerts" id="alerts"></ul>
-      <button class="btn glass" id="tv">شاشة كاملة</button>
-      <div class="kpis glass" id="kpis"></div></section>
+  let filter = 'all', scene = null, left = false, live = null, shown = null, mode = 'live'
+  page.innerHTML = `<h1 class="sr">الصالة</h1><ul class="alerts top" id="alerts"></ul>
+    <section class="watch" id="watch"><div class="screen"><div class="head"><div class="tabs" id="views"></div><button class="btn text" id="tv">شاشة كاملة</button></div>
+        <div class="stage" id="live"></div><div class="world" id="world" hidden></div><div id="under"></div></div>
+      <aside class="feed"><h2>اللي حصل، بالصورة</h2><ul id="feed"></ul></aside></section>
+    <div class="kpis" id="kpis"></div>
     <section class="panel" id="list"><div class="head"><div class="tabs" id="filters"></div>
       <ul class="key"><li class="waiting">مستنية طلب</li><li class="ordered">الطلب اتاخد</li><li class="eating">بياكلوا</li><li class="late">اتأخرنا</li></ul></div>
       <div class="cards" id="cards"></div></section>`
-  import('./scene.js').then(m => { if (!left) { scene = new m.Hall($('#world'), id => run(() => openTable(id))()); if (state) view.update() } })
-    .catch(e => { console.warn(e); $('.floor3d')?.classList.add('flat') })
-  const slots = new Map(), cards = $('#cards')
+  const slots = new Map(), cards = $('#cards'), feed = new Map()
   $('#tv').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()
+  const open = (kind, id) => {
+    mode = kind
+    $('#world').hidden = kind !== 'map'; $('#live').hidden = kind === 'map'
+    if (kind === 'map') {
+      if (!scene) import('./scene.js').then(m => { if (!left && !scene) { scene = new m.Hall($('#world'), id => run(() => openTable(id))()); view.update() } }).catch(e => { console.warn(e); toast('الجهاز ده مش بيدعم الرسم المجسم', true) })
+    } else if (shown !== id) { live?.stop(); shown = id; live = stage(id, $('#live'), 1280) }
+    view.update()
+  }
   const view = {
     update() {
-      const k = state.kpi
+      if (!state) return
+      const k = state.kpi, cams = config.cameras.filter(c => c.enabled)
+      $('#watch').hidden = !cams.length
+      if (cams.length && mode === 'live' && !cams.some(c => c.id === shown)) return open('live', cams[0].id)
+      paint($('#views'), cams.map(c => `<button data-cam="${c.id}" class="${mode === 'live' && shown === c.id ? 'on' : ''}">${esc(c.name)}</button>`).join('') + `<button data-map class="${mode === 'map' ? 'on' : ''}">خريطة الصالة</button>`)
+      live?.draw()
+      paint($('#under'), under())
       paint($('#kpis'), [[`${k.busy}<small> من ${k.tables}</small>`, 'ترابيزات مشغولة'], [k.free, 'فاضية'],
         [k.waiting, 'مستنية طلب'], [k.guests, 'زباين دلوقتي'], [k.staff, 'ويترز في الصالة']]
         .map(([v, l]) => `<div><b>${v}</b><span>${l}</span></div>`).join(''))
       paint($('#filters'), FILTERS.map(([id, name, f]) => `<button data-f="${id}" class="${filter === id ? 'on' : ''}">${name} <span class="muted">${state.tables.filter(f).length}</span></button>`).join(''))
       paint($('#alerts'), state.alerts.map(a => `<li><div class="t">${esc(a.text)} <span class="muted">${time(a.ts)}</span></div>
         <span>${a.table_id ? `<button class="btn" data-open="${a.table_id}">شوف الترابيزة</button>` : ''}<button class="btn text" data-ack="${a.id}">تمام</button></span></li>`).join(''))
-      if (scene && state.tables.length) {
+      // Questions first, then the newest. Lines are kept, so pictures never flicker.
+      const lines = [...state.moments].sort((a, b) => (b.type.startsWith('ask') && b.verdict == null) - (a.type.startsWith('ask') && a.verdict == null) || b.ts - a.ts).slice(0, 12), ul = $('#feed')
+      if (!lines.length) paint(ul, '<li class="muted">أول ما حد يقعد أو الويتر يوصل، هتلاقي اللحظة هنا بصورتها.</li>')
+      else {
+        if (ul._html != null) { ul._html = null; ul.innerHTML = '' }
+        for (const [id, el] of feed) if (!lines.some(m => m.id === id)) { el.remove(); feed.delete(id) }
+        lines.forEach((m, i) => {
+          if (!feed.has(m.id)) { const d = document.createElement('div'); d.className = 'slot'; feed.set(m.id, d) }
+          const el = feed.get(m.id); paint(el, moment(m)); if (ul.children[i] !== el) ul.insertBefore(el, ul.children[i] || null)
+        })
+      }
+      if (scene && mode === 'map' && state.tables.length) {
         scene.update(state, config.settings.floor_size)
         for (const t of state.tables) {
           const el = scene.tags.get(t.id), from = { waiting: t.seated_at, ordered: t.order_at, eating: t.served_at }[t.phase]
@@ -179,12 +223,14 @@ function hall() {
           paint(el, `<b>${esc(t.name)}</b>${from ? since(from) : ''}<span class="sr">${label(t)}</span>`)
         }
       }
-      $('.floor3d').classList.toggle('blank', !state.tables.length)
       const show = state.tables.filter(FILTERS.find(f => f[0] === filter)[2])
+      $('#list .head').hidden = $('#kpis').hidden = !state.tables.length
       if (!show.length) {
         slots.clear()
-        return paint(cards, state.tables.length ? '<p class="muted">مفيش ترابيزات هنا دلوقتي.</p>'
-          : `<div class="nothing"><h2>ابدأ في 3 خطوات</h2><ol class="steps"><li>ضيف كاميرا من صفحة الكاميرات.</li><li>حدد مكان كل ترابيزة على الصورة، مرة واحدة بس.</li><li>اضغط على ويتر عشان البرنامج يتعلم اليونيفورم.</li></ol><a href="#cameras">روح للكاميرات</a></div>`)
+        return paint(cards, state.tables.length ? '<p class="muted">مفيش ترابيزات هنا دلوقتي.</p>' : cams.length
+          ? `<div class="nothing"><h2>حدد الترابيزات</h2><p>الكاميرا شغالة. فاضل تعلّم على مكان كل ترابيزة في الصورة، مرة واحدة بس.</p><a class="btn primary" href="#camera/${cams[0].id}">حدد الترابيزات</a></div>`
+          : `<div class="nothing"><h2>وصّل أول كاميرا</h2><p>وصّل كاميرات المطعم، أو ارفع فيديو، أو شوفه الأول شغال على فيديو حقيقي من مطعم.</p>
+            <div class="row"><button class="btn primary" data-add>ضيف كاميرا أو فيديو</button><button class="btn" data-sample>شغّله على فيديو حقيقي</button></div></div>`)
       }
       if (cards._html != null) { cards._html = null; cards.innerHTML = '' }
       for (const [id, el] of slots) if (!show.some(t => t.id === id)) { el.remove(); slots.delete(id) }
@@ -197,13 +243,28 @@ function hall() {
       })
     },
   }
+  /** The line under the picture: what is playing, and whether the analysis is ready. */
+  function under() {
+    const a = state.ai, c = config.cameras.find(c => c.id === shown)
+    if (!web || mode === 'map' || !c) return ''
+    const text = a.state === 'idle' || c.kind === 'sample' ? '' : a.state !== 'ready' ? `<p>بنحمّل الذكاء الاصطناعي على جهازك: <b class="num">${a.progress}%</b>. ده بيحصل مرة واحدة بس.</p><progress max="100" value="${a.progress}"></progress>`
+      : a.rate < 1 ? `<p class="muted">الفيديو ماشي بسرعة <span class="num">${a.rate}x</span> عشان جهازك يلحق يحلل كل لحظة. على كارت شاشة أقوى بيمشي بسرعته.</p>` : ''
+    return `<div class="under">${text}
+      ${c.kind === 'sample' ? '<p class="muted">ده فيديو حقيقي من مطعم. الموديل حلله قبل كده، عشان يفتحلك فوراً. فيديوهاتك انت بتتحلل على جهازك قدامك.</p>' : ''}<div class="row"><button class="btn primary" data-add>جرّب فيديو بتاعك أو يوتيوب</button></div></div>`
+  }
   page.onclick = run(async e => {
-    const open = e.target.closest('[data-open]'), ack = e.target.closest('[data-ack]'), f = e.target.closest('[data-f]')
-    if (open) await openTable(+open.dataset.open)
-    if (ack) await api(`alerts/${ack.dataset.ack}/ack`, 'POST')
-    if (f) { filter = f.dataset.f; view.update() }
+    const at = q => e.target.closest(q)
+    if (at('[data-open]')) await openTable(+at('[data-open]').dataset.open)
+    if (at('[data-ack]')) await api(`alerts/${at('[data-ack]').dataset.ack}/ack`, 'POST')
+    if (at('[data-f]')) { filter = at('[data-f]').dataset.f; view.update() }
+    if (at('[data-cam]')) open('live', +at('[data-cam]').dataset.cam)
+    if (at('[data-map]')) open('map')
+    if (at('[data-shot]')) showShot(+at('[data-shot]').dataset.shot)
+    if (at('[data-judge]')) await judge(at('[data-judge]'))
+    if (at('[data-add]')) addCamera()
+    if (at('[data-sample]')) { const b = at('[data-sample]'); b.disabled = true; b.textContent = 'بنجهّز الفيديو…'; try { await api('sample', 'POST'); await refresh(); go() } finally { b.disabled = false } }
   })
-  view.leave = () => { left = true; scene?.stop() }
+  view.leave = () => { left = true; live?.stop(); scene?.stop() }
   return view
 }
 document.addEventListener('fullscreenchange', () => document.body.classList.toggle('tv', !!document.fullscreenElement))
@@ -221,16 +282,26 @@ function stage(id, el, width = 960) {
       const cam = state?.cameras.find(c => c.id === id)
       if (!cam) return
       el.classList.toggle('live', (cam.status === 'live' || !!web && !cam.error) && s.seen)
-      $('.msg', el).textContent = cam.error || STATUS[cam.status] + '…'
+      $('.msg', el).textContent = cam.error || (cam.status === 'live' ? 'بنحمّل الصورة' : STATUS[cam.status]) + '…'
       const pts = poly => poly.map(([x, y]) => `${x * s.w},${y * s.h}`).join(' ')
+      const k = Math.min(2.6, Math.max(1, 640 / (el.clientWidth || 640)))      // the drawing shrinks with the screen, the words must not
+      svg.style.setProperty('--k', k)
       const zones = config.zones.filter(z => z.camera_id === id).map(z => {
         const t = state.tables.find(t => t.id === z.table_id)
         const cx = z.polygon.reduce((a, p) => a + p[0], 0) / z.polygon.length * s.w
-        const top = Math.max(26, Math.min(...z.polygon.map(p => p[1])) * s.h - 8)
-        return `<polygon class="zone ${t?.phase || ''} ${t?.late ? 'late' : ''}" points="${pts(z.polygon)}"/><text x="${cx}" y="${top}">${esc(t?.name)}</text>`
+        const top = Math.max(26 * k, Math.min(...z.polygon.map(p => p[1])) * s.h - 8)
+        return `<polygon class="zone ${t?.phase || ''} ${t?.late ? 'late' : ''}" points="${pts(z.polygon)}"/><text x="${cx}" y="${top}">ترابيزة ${esc(t?.name)}</text>`
       }).join('')
-      const who = tracks ? cam.tracks.map(({ box: [a, b, c, d], staff }) =>
-        `<rect class="who ${staff ? 'staff' : ''}" x="${a * s.w}" y="${b * s.h}" width="${(c - a) * s.w}" height="${(d - b) * s.h}" rx="4"/>`).join('') : ''
+      const said = []
+      const tag = (x, y, text, cls) => {
+        x *= s.w; y = Math.min(s.h - 6, Math.max(20 * k, y * s.h - 7))
+        if (!text || said.some(p => Math.abs(p[0] - x) < 60 * k && Math.abs(p[1] - y) < 20 * k)) return ''      // never print one word over another
+        said.push([x, y])
+        return `<text class="lab ${cls}" x="${x}" y="${y}">${text}</text>`
+      }
+      const who = tracks ? cam.tracks.map(({ box: [a, b, c, d], staff, known, writing }) =>
+        `<rect class="who ${staff ? 'staff' : ''}" x="${a * s.w}" y="${b * s.h}" width="${(c - a) * s.w}" height="${(d - b) * s.h}" rx="4"/>${tag((a + c) / 2, b, writing ? 'ويتر بيكتب الطلب' : staff ? 'ويتر' : known ? 'زبون' : '', staff ? 'staff' : '')}`).join('')
+        + (cam.dishes || []).map(({ box: [a, b, c, d], kind }) => `<rect class="who dish" x="${a * s.w}" y="${b * s.h}" width="${(c - a) * s.w}" height="${(d - b) * s.h}" rx="3"/>${tag((a + c) / 2, d + .02 + .035 * k, kind === 'food' ? 'أكل' : 'مشروب', 'dish')}`).join('') : ''
       paint(svg, zones + who + s.extra)
     },
     at(e) { const r = el.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height].map(v => +Math.min(1, Math.max(0, v)).toFixed(4)) },
@@ -255,7 +326,6 @@ function hints(live, id) {
   const all = [...live.hints]
   if (live.status === 'live') {
     if (!config.zones.some(z => z.camera_id === id)) all.push('لسه مفيش ترابيزات متحددة في الكاميرا دي')
-    if (!config.demo && !config.settings.staff_colors.length) all.push('لون يونيفورم الويتر مش متحدد، فتمييزه هيبقى تقريبي')
   }
   return all.map(h => `<li>${esc(h)}</li>`).join('')
 }
@@ -287,7 +357,7 @@ function cameras() {
         s.draw()
         const live = state.cameras.find(x => x.id === c.id)
         if (live) paint($('.hints', info.closest('.cam')), hints(live, c.id))
-        if (live) info.textContent = `${c.area}، ${STATUS[live.status]}${live.fps && !config.demo ? `، ${live.fps} تحليل في الثانية` : ''}`
+        if (live) info.textContent = `${c.area}، ${STATUS[live.status]}${live.fps ? `، ${live.fps} تحليل في الثانية` : ''}`
       }
     },
     leave() { stages.forEach(([s]) => s.stop()) },
@@ -296,54 +366,99 @@ function cameras() {
 function addCamera() {
   const d = $('#dialog')
   const areas = [...new Set(config.cameras.map(c => c.area).concat('الصالة'))]
-  d.innerHTML = `<form><h2>كاميرا جديدة</h2>
-    <label>النوع<select name="kind">${web ? '<option value="upload">فيديو من جهازك</option><option value="webcam">كاميرا الجهاز ده</option><option value="pc">كاميرات المطعم أو يوتيوب</option>' : ''}
-      <option value="ip" data-pc>كاميرا مراقبة (IP / DVR / NVR)</option><option value="youtube" data-pc>لينك يوتيوب</option>
-      <option value="file" data-pc>ملف فيديو على الجهاز</option><option value="usb" data-pc>كاميرا USB</option></select></label>
-    <div class="form" id="fields"></div>
-    <div class="two common"><label>اسم الكاميرا<input name="name" required maxlength="60" value="كاميرا ${config.demo && web ? 1 : config.cameras.length + 1}"></label>
-    <label>المكان<input name="area" list="areas" value="${esc(areas[0])}" required><datalist id="areas">${areas.map(a => `<option value="${esc(a)}">`).join('')}</datalist></label></div>
-    <p class="muted common">الكاميرات اللي شايفة نفس المكان اكتبلها نفس اسم المكان، عشان محدش يتحسب مرتين.</p>
-    <p class="err" hidden></p>
-    <div class="row"><button class="btn primary">ضيف الكاميرا</button><button type="button" class="btn text" data-x>إلغاء</button></div></form>`
-  if (web) $$('[data-pc]', d).forEach(o => o.remove())
-  const f = $('form', d), fields = $('#fields', d)
+  const kinds = web ? [['upload', 'فيديو من جهازك'], ['screen', 'يوتيوب أو أي شاشة'], ['webcam', 'كاميرا الجهاز ده'], ['pc', 'كاميرات المطعم']]
+    : [['ip', 'كاميرات المطعم'], ['upload', 'ملف فيديو'], ['youtube', 'لينك يوتيوب'], ['usb', 'كاميرا USB']]
+  d.oncancel = null
+  d.className = 'wide'
+  d.innerHTML = `<div class="form"><h2>ضيف كاميرا أو فيديو</h2><div class="tabs">${kinds.map(([k, n]) => `<button type="button" data-k="${k}">${n}</button>`).join('')}</div><form id="add-form"></form></div>`
+  d.onclose = () => { d.className = ''; d.onclose = null }
+  const f = $('#add-form', d)
+  const area = `<label>المكان<input name="area" list="areas" value="${esc(areas[0])}" required maxlength="60"><datalist id="areas">${areas.map(a => `<option value="${esc(a)}">`).join('')}</datalist></label>`
+  const common = `<div class="two"><label>الاسم<input name="name" required maxlength="60" value="كاميرا ${config.cameras.length + 1}"></label>${area}</div>`
+  const foot = text => `<p class="err" hidden></p><div class="row">${text ? `<button class="btn primary">${text}</button>` : ''}<button type="button" class="btn text" data-x>إلغاء</button></div>`
+  const free = '<p class="muted">معندكش فيديو؟ نزّل واحد حقيقي مجاني: <a href="https://mixkit.co/free-stock-video/waiter-taking-customer-order-in-the-restaurant-24405/" target="_blank" rel="noopener">ويتر بياخد طلب</a>، <a href="https://mixkit.co/free-stock-video/we-are-serving-food-and-coffee-to-customer-24400/" target="_blank" rel="noopener">أكل وقهوة بينزلوا</a>، <a href="https://mixkit.co/free-stock-video/couple-in-the-cafe-talking-to-the-waiter-24406/" target="_blank" rel="noopener">اتنين بيطلبوا</a>.</p>'
   const forms = {
-    upload: '<label>ملف الفيديو (MP4 أو WebM)<input name="blob" type="file" accept="video/*" required></label><p class="muted">بيتحلل على جهازك ومابيترفعش لأي مكان. أول مرة بيحمّل موديل الذكاء الاصطناعي، من 20 لـ 60 ميجا.</p>',
-    webcam: '<p class="muted">المتصفح هيطلب إذن الكاميرا. الصورة بتفضل على جهازك.</p>',
-    pc: `<p>المتصفح مابيقدرش يوصل لكاميرات الشبكة ولا يوتيوب مباشرة. البرنامج المتسطب على جهاز المطعم بيشغّلهم.</p><p><a href="${ZIP}">نزّل البرنامج لويندوز</a>، فك الضغط في <span class="num">C:\\milex</span>، وشغّل <span class="num">start.bat</span>.</p>`,
-    ip: `<label>ماركة الكاميرا<select name="brand"><option value="hikvision">Hikvision / HiLook</option><option value="dahua">Dahua / Imou</option>
-        <option value="tapo">TP-Link Tapo</option><option value="reolink">Reolink</option><option value="uniview">Uniview</option><option value="">ماركة تانية: معايا رابط RTSP</option></select></label><div class="form" id="ip"></div>`,
-    youtube: '<label>لينك الفيديو<input name="url" class="ltr" required placeholder="https://www.youtube.com/watch?v=…"></label>',
-    file: '<label>مسار الملف على الجهاز<input name="url" class="ltr" required placeholder="C:\\Videos\\restaurant.mp4"></label>',
-    usb: '<label>رقم الكاميرا (الأولى 0)<input name="url" class="ltr" required value="0" inputmode="numeric"></label>',
-  }
-  const ipFields = () => {
-    $('#ip', d).innerHTML = f.brand.value ? `<div class="two"><label>عنوان IP<input name="host" class="ltr" required placeholder="192.168.1.64"></label>
-        <label>رقم القناة في الـ DVR<input name="channel" type="number" min="1" max="256" value="1"></label>
+    upload: `<label>ملف الفيديو<input name="blob" type="file" accept="video/*,.mkv,.avi,.ts,.dav" required></label>${free}<p class="muted">${web ? 'بيتحلل على جهازك ومابيترفعش لأي مكان.' : 'بيتحفظ على جهاز البرنامج بس.'}</p>${common}${foot('شغّل الفيديو')}`,
+    screen: `<ol class="steps"><li>افتح فيديو اليوتيوب (أو أي موقع كاميرات) في تبويب تاني وشغّله.</li><li>اضغط "اختار التبويب" واختار تبويب الفيديو.</li></ol>
+      <label>لينك يوتيوب (لو عايز نفتحهولك)<input name="link" class="ltr" placeholder="https://www.youtube.com/watch?v=…"></label><div><button type="button" class="btn" data-youtube>افتح الفيديو في تبويب</button></div>${common}${foot('اختار التبويب')}`,
+    webcam: `<p class="muted">المتصفح هيطلب إذن الكاميرا. الصورة بتفضل على جهازك.</p>${common}${foot('شغّل الكاميرا')}`,
+    pc: `<p>المتصفح ممنوع يوصل لكاميرات الشبكة. البرنامج المتسطب على جهاز المطعم بيدوّر عليها لوحده، وبيوصّل كاميرات كتير و DVR مرة واحدة.</p>
+      <ol class="steps"><li><a href="${ZIP}">نزّل البرنامج لويندوز</a> وفك الضغط في <span class="num">C:\\milex</span></li><li>شغّل <span class="num">start.bat</span></li><li>من هناك: ضيف كاميرا، وبعدين "دوّر على الكاميرات".</li></ol>${foot('')}`,
+    ip: `<div class="row"><button type="button" class="btn" data-find>دوّر على الكاميرات في الشبكة</button><span class="muted" data-found></span></div><ul class="list found"></ul>
+      <div class="two"><label>عنوان الكاميرا أو الـ DVR (IP)<input name="host" class="ltr" placeholder="192.168.1.64"></label>
+        <label>الماركة<select name="brand"><option value="">اعرفها لوحدك</option><option value="hikvision">Hikvision / HiLook</option><option value="dahua">Dahua / Imou</option><option value="tapo">TP-Link Tapo</option><option value="reolink">Reolink</option><option value="uniview">Uniview</option></select></label>
         <label>اسم المستخدم<input name="user" class="ltr" autocomplete="off" value="admin"></label>
-        <label>باسورد الكاميرا<input name="password" class="ltr" type="password" autocomplete="new-password"></label>
-        <label>البورت<input name="port" type="number" value="554"></label>
-        <label>الجودة<select name="sub"><option value="1">أخف (أنسب لكذا كاميرا)</option><option value="">أعلى جودة</option></select></label></div>`
-      : '<label>الرابط<input name="url" class="ltr" required placeholder="rtsp://user:pass@192.168.1.64:554/stream"></label>'
+        <label>باسورد الكاميرا<input name="password" class="ltr" type="password" autocomplete="new-password"></label></div>
+      <details><summary>إعدادات متقدمة</summary><div class="two"><label>البورت<input name="port" type="number" min="1" max="65535" value="554"></label>
+        <label>الجودة<select name="sub"><option value="1">أخف (أنسب لكذا كاميرا)</option><option value="">أعلى جودة</option></select></label></div>
+        <label>أو رابط RTSP كامل لأي ماركة تانية<input name="url" class="ltr" placeholder="rtsp://user:pass@192.168.1.64:554/stream"></label></details>
+      <div class="channels"></div>${foot('اختبر الاتصال')}`,
+    youtube: `<label>لينك الفيديو<input name="url" class="ltr" required placeholder="https://www.youtube.com/watch?v=…"></label>${common}${foot('شغّل الفيديو')}`,
+    usb: `<label>رقم الكاميرا (الأولى 0)<input name="url" class="ltr" required value="0" inputmode="numeric"></label>${common}${foot('شغّل الكاميرا')}`,
   }
-  const kindFields = () => { fields.innerHTML = forms[f.kind.value]; const pc = f.kind.value === 'pc'; $('.btn.primary', f).hidden = pc; $$('.common', f).forEach(e => { e.hidden = pc }); if (f.kind.value === 'ip') { f.brand.onchange = ipFields; ipFields() } }
-  f.kind.onchange = kindFields
-  kindFields()
-  $('[data-x]', d).onclick = () => d.close()
+  let kind, found = null
+  const say = text => { const p = $('.err', f); p.hidden = !text; p.textContent = text || '' }
+  const pick = k => {
+    kind = k; found = null
+    $$('[data-k]', d).forEach(b => b.classList.toggle('on', b.dataset.k === k))
+    f.innerHTML = forms[k]
+    $('[data-x]', f).onclick = () => d.close()
+    if (k === 'screen') $('[data-youtube]', f).onclick = () => { const u = f.link.value.trim(); if (/^https:\/\/(www\.|m\.)?(youtube\.com|youtu\.be)\//.test(u)) window.open(u, '_blank', 'noopener'); else say('الصق لينك يوتيوب الأول') }
+    if (k === 'ip') {
+      f.oninput = e => { if (!e.target.closest('.channels') && found) { found = null; $('.channels', f).innerHTML = ''; $('.btn.primary', f).textContent = 'اختبر الاتصال' } }
+      $('[data-find]', f).onclick = async e => {
+        const b = e.currentTarget, note = $('[data-found]', f); b.disabled = true; note.textContent = 'بندوّر، حوالي 5 ثواني…'
+        try {
+          const list = await api('discover')
+          note.textContent = list.length ? `لقينا ${list.length}. اختار واحد:` : 'مالقيناش كاميرات. اتأكد إن الكمبيوتر على نفس الشبكة، أو اكتب العنوان بإيدك.'
+          $('.found', f).innerHTML = list.map((c, i) => `<li><span><span class="num">${esc(c.host)}</span> <span class="muted">${esc(c.name || 'كاميرا أو جهاز تسجيل')}${c.rtsp ? '' : '، الـ RTSP مقفول فيه'}</span></span><button type="button" class="btn" data-i="${i}">اختار</button></li>`).join('')
+          for (const x of $$('.found [data-i]', f)) x.onclick = () => { const c = list[x.dataset.i]; f.host.value = c.host; f.brand.value = c.brand; f.password.focus() }
+        } catch (err) { note.textContent = err.message } finally { b.disabled = false }
+      }
+    }
+  }
+  const check = async v => {
+    found = await api('check', 'POST', v)
+    if (found.error) { const text = found.error; found = null; throw new Error(text) }
+    $('.channels', f).innerHTML = `<p>الاتصال شغال. اختار اللي هتضيفه${found.channels.length > 1 ? ` من ${found.channels.length} كاميرات` : ''}:</p><ul>${found.channels.map(({ channel: c, photo }) => `<li><label class="pick-cam">${photo ? `<img src="${photo}" alt="">` : '<span class="nopic">من غير صورة</span>'}
+      <span class="check"><input type="checkbox" data-ch="${c}" ${photo || found.channels.length > 16 ? 'checked' : ''}><input data-name="${c}" value="كاميرا ${config.cameras.length + c}" maxlength="60" aria-label="اسم الكاميرا"></span></label></li>`).join('')}</ul>
+      ${area}<p class="muted">الكاميرات اللي شايفة نفس المكان سيبلها نفس اسم المكان، عشان محدش يتحسب مرتين.</p>`
+    $('.btn.primary', f).textContent = 'ضيف الكاميرات'
+  }
   f.onsubmit = async e => {
-    e.preventDefault()
-    const v = Object.fromEntries(new FormData(f))
-    if ('sub' in v) v.sub = !!v.sub
-    for (const k of ['channel', 'port']) if (k in v) v[k] = +v[k]
-    const go = $('.btn.primary', f); go.disabled = true
+    e.preventDefault(); say('')
+    const v = Object.fromEntries(new FormData(f)), b = $('.btn.primary', f), text = b.textContent
+    b.disabled = true
     try {
-      const { id } = await api('cameras', 'POST', v)
+      let id
+      if (kind === 'ip') {
+        const body = { ...v, port: +v.port, sub: !!v.sub, url: v.url.trim(), host: v.host.trim() }
+        if (!body.host && !body.url) throw new Error('اكتب عنوان الكاميرا، أو دوّر عليها في الشبكة')
+        if (!found) { b.textContent = 'بنجرّب الاتصال…'; await check(body); return }
+        const channels = $$('[data-ch]:checked', f).map(c => ({ channel: +c.dataset.ch, name: $(`[data-name="${c.dataset.ch}"]`, f).value || `كاميرا ${c.dataset.ch}`, area: v.area }))
+        if (!channels.length) throw new Error('اختار كاميرا واحدة على الأقل')
+        id = body.url ? (await api('cameras', 'POST', { name: channels[0].name, area: v.area, kind: 'ip', url: body.url })).id
+          : (await api('cameras/many', 'POST', { ...body, brand: found.brand, channels })).ids[0]
+        if (channels.length > 1) { await refresh(); d.close(); location.hash = 'cameras'; return }
+      } else if (kind === 'upload' && !web) {
+        const { path } = await sendFile(v.blob, p => { b.textContent = `بيترفع ${p}%` })
+        id = (await api('cameras', 'POST', { name: v.name, area: v.area, kind: 'file', url: path })).id
+      } else id = (await api('cameras', 'POST', { ...v, kind })).id
       await refresh(); d.close(); location.hash = `camera/${id}`
-    } catch (err) { const p = $('.err', d); p.hidden = false; p.textContent = err.message; go.disabled = false }
+    } catch (err) { say(err.message) } finally { b.disabled = false; if (/…$|%$/.test(b.textContent)) b.textContent = found ? 'ضيف الكاميرات' : text }
   }
+  $$('[data-k]', d).forEach(b => { b.onclick = () => pick(b.dataset.k) })
+  pick(kinds[0][0])
   d.showModal()
 }
+const sendFile = (file, progress) => new Promise((ok, no) => {
+  const x = new XMLHttpRequest()
+  x.open('POST', `/api/videos?name=${encodeURIComponent(file.name)}`)
+  x.upload.onprogress = e => progress(Math.round(e.loaded / e.total * 100))
+  x.onload = () => { let r = {}; try { r = JSON.parse(x.response) } catch {} ; x.status === 200 ? ok(r) : no(new Error(r.detail || 'الفيديو ماترفعش')) }
+  x.onerror = () => no(new Error('الاتصال اتقطع والفيديو بيترفع'))
+  x.send(file)
+})
 
 // ---------------------------------------------------------------- one camera setup
 function setup(id) {
@@ -355,7 +470,7 @@ function setup(id) {
       <div id="tool" class="panel"></div></div></div>`
   const s = stage(id, $('.stage'), 1280)
   const tool = $('#tool')
-  let mode, points = [], ideas = [], floorPts = [], click = () => {}, extras = () => ''
+  let looking, quietly = true, mode, points = [], ideas = [], floorPts = [], teach = true, click = () => {}, extras = () => ''
   const redraw = () => { s.extra = extras(); s.draw(mode !== 'floor') }
   const dots = ps => ps.map(([x, y], i) => `<circle class="dot" cx="${x * s.w}" cy="${y * s.h}" r="7"/>${mode === 'floor' ? `<text x="${x * s.w}" y="${y * s.h - 14}">${i + 1}</text>` : ''}`).join('')
 
@@ -374,15 +489,19 @@ function setup(id) {
               <span><button class="btn text" data-edit="${t.id}">عدّل</button><button class="btn text danger" data-rm="${t.id}">شيل</button></span></li>`
           }).join('') || '<li class="muted">لسه مفيش ترابيزات في الكاميرا دي.</li>'}</ul>`
         $('#done').onclick = run(() => ask(points))
-        $('#auto').onclick = run(async () => {
+        const suggest = async quiet => {
           ideas = await api(`cameras/${id}/proposals`)
           redraw()
-          if (!ideas.length) return toast('مالقيناش ترابيزات واضحة. سيب الكاميرا شغالة نص دقيقة وجرب تاني، أو ارسمها بإيدك.')
-          tool.innerHTML = `<p>لقينا ${ideas.length} ترابيزات (الخط المتقطع). راجعهم على الصورة.</p>
+          if (!ideas.length) return quiet || toast('مالقيناش ترابيزات واضحة. سيب الكاميرا شغالة نص دقيقة وجرب تاني، أو ارسمها بإيدك.')
+          tool.innerHTML = `<p>${ideas.length === 1 ? 'لقينا ترابيزة واحدة (الخط المتقطع). راجعها' : `لقينا ترابيزات: ${ideas.length} (الخط المتقطع). راجعهم`} على الصورة.</p>
             <div class="row"><button class="btn primary" id="ok">اعتمدهم</button><button class="btn text" id="no">إلغاء</button></div>`
           $('#ok').onclick = run(async () => { for (const i of ideas) await api(`cameras/${id}/zones`, 'POST', i); await refresh(); modes.tables() })
-          $('#no').onclick = () => modes.tables()
-        })
+          $('#no').onclick = () => { quietly = false; modes.tables() }
+        }
+        $('#auto').onclick = run(() => suggest(false))
+        clearInterval(looking)
+        // A new camera: find its tables without being asked.
+        if (!mine.length && quietly) looking = setInterval(() => { if (mode !== 'tables' || points.length || ideas.length || !$('#auto')) clearInterval(looking); else suggest(true).catch(() => {}) }, 3000)
         for (const b of $$('[data-rm]', tool)) b.onclick = run(async () => { await api(`cameras/${id}/zones/${b.dataset.rm}`, 'DELETE'); await refresh(); modes.tables() })
         for (const b of $$('[data-edit]', tool)) b.onclick = () => edit(config.tables.find(t => t.id == b.dataset.edit))
       }
@@ -422,11 +541,14 @@ function setup(id) {
     },
     staff() {
       extras = () => ''
-      tool.innerHTML = `<p class="muted">اضغط على أي ويتر في الصورة. البرنامج هيتعلم لون اليونيفورم ويميزه عن الزباين. كرر الضغط على كذا ويتر وفي إضاءات مختلفة لنتيجة أدق.</p>
-        <ul class="list">${config.settings.staff_colors.map((c, i) => `<li><span class="swatch" style="background:${esc(c)}"></span><button class="btn text danger" data-i="${i}">شيل</button></li>`).join('')
-        || '<li class="muted">لسه مفيش يونيفورم. لحد ما تحدده، هنخمن الويتر من وقفته جنب الترابيزة، وده أقل دقة.</li>'}</ul>`
+      const known = config.settings.staff_colors
+      tool.innerHTML = `<p>البرنامج بيعرف الويتر من شكله ولبسه ووقفته، من غير إعداد. لو غلط في حد، علّمه:</p>
+        <div class="row" role="radiogroup"><button class="btn ${teach ? 'primary' : ''}" data-teach="1">ده ويتر</button><button class="btn ${teach ? '' : 'primary'}" data-teach="">ده زبون</button></div>
+        <p class="muted">اختار، وبعدين اضغط على الشخص في الصورة. كل ما تعلّمه أكتر من ويترز مطعمك، بيبقى أدق.</p>
+        <ul class="list">${known.map((c, i) => `<li><span class="swatch" style="background:${esc(c.color)}"></span><span>${c.guest ? 'زبون' : 'ويتر'}</span><button class="btn text danger" data-i="${i}">شيل</button></li>`).join('')}</ul>`
+      for (const b of $$('[data-teach]', tool)) b.onclick = () => { teach = !!b.dataset.teach; modes.staff() }
       for (const b of $$('[data-i]', tool)) b.onclick = run(async () => { await api(`staff/${b.dataset.i}`, 'DELETE'); await refresh(); modes.staff() })
-      click = async p => { try { await api('staff', 'POST', { camera_id: id, x: p[0], y: p[1] }); await refresh(); toast('اتعلمنا لون اليونيفورم'); modes.staff() } catch (e) { toast(e.message, true) } }
+      click = async p => { try { await api('staff', 'POST', { camera_id: id, x: p[0], y: p[1], staff: teach }); await refresh(); toast(teach ? 'عرفنا إن ده ويتر' : 'عرفنا إن ده زبون'); modes.staff() } catch (e) { toast(e.message, true) } }
       redraw()
     },
     floor() {
@@ -474,7 +596,7 @@ function setup(id) {
   $$('.tabs button').forEach(b => b.onclick = () => open(b.dataset.m))
   s.el.onclick = e => click(s.at(e))
   open('tables')
-  return { update: redraw, leave: () => s.stop() }
+  return { update: redraw, leave: () => { clearInterval(looking); s.stop() } }
 }
 
 // ---------------------------------------------------------------- reports
@@ -482,7 +604,6 @@ function reports() {
   const today = new Date(); today.setHours(0, 0, 0, 0)
   page.innerHTML = `<div class="head"><h1>التقارير</h1><div class="row"><a id="csv" download="milex-report.csv">نزّل ملف Excel (CSV)</a><label style="grid-auto-flow:column;align-items:center;gap:12px">الفترة<select id="range">
     <option value="1">النهارده</option><option value="2">من امبارح</option><option value="7">آخر 7 أيام</option><option value="30">آخر 30 يوم</option></select></label></div></div><div id="rep" class="stack"></div>`
-  if (config.demo && web) $('#range').value = 7
   const load = run(async () => {
     const end = new Date(today); end.setDate(end.getDate() + 1)
     const start = new Date(end); start.setDate(start.getDate() - $('#range').value)
@@ -490,7 +611,7 @@ function reports() {
     const [r, alerts] = await Promise.all([api(`report?start=${start / 1000}&end=${end / 1000}`), api('alerts')])
     if (!$('#rep')) return
     $('#rep').innerHTML = `<div class="kpis">${[[r.sessions, 'مجموعات قعدت'], [r.guests, 'زباين'], [mins(r.avg_wait), 'متوسط انتظار الطلب'], [mins(r.avg_stay), 'متوسط القعدة'], [r.late, 'مرات اتأخرنا'],
-      [r.untouched == null ? '–' : `${Math.round(r.untouched * 100)}%`, 'قراءات ماحتاجتش تصحيح']]
+      [r.checked ? `${r.right}<small> من ${r.checked}</small>` : '–', 'قراءات صح من اللي راجعتها']]
       .map(([v, l]) => `<div><b>${v}</b><span>${l}</span></div>`).join('')}</div>
       <section class="panel"><h2>عدد المجموعات حسب ساعة الوصول</h2>${r.sessions ? hours(r.hours) : '<p class="muted">مفيش بيانات في الفترة دي.</p>'}</section>
       <section class="panel"><h2>كل ترابيزة</h2><table><thead><tr><th>الترابيزة</th><th>مجموعات</th><th>انتظار الطلب</th><th>مدة القعدة</th><th>تأخير</th></tr></thead><tbody>
@@ -538,9 +659,9 @@ function settings() {
     <section class="section"><h2>مواعيد التنبيه</h2><div class="two">${num('order_late', 'نبّهني لو محدش أخد الطلب بعد (دقايق)', 60)}${num('food_late', 'نبّهني لو الأكل اتأخر بعد (دقايق، 0 يوقفه)', 60)}</div></section>
     <section class="section"><h2>إزاي نفهم اللي بيحصل</h2><div class="two">
       ${num('seat_confirm', 'نعتبر الترابيزة مشغولة بعد (ثواني)', 1)}${num('empty_confirm', 'نعتبرها فضيت بعد (ثواني)', 1)}
-      ${num('order_visit', 'وقفة الويتر اللي تبقى أخد طلب (ثواني)', 1)}${num('serve_visit', 'وقفة الويتر اللي تبقى نزّل أكل (ثواني)', 1)}
-      ${num('serve_gap', 'أقل وقت بين الطلب والأكل (ثواني)', 1)}${num('staff_threshold', 'دقة مطابقة اليونيفورم (0.4 لـ 0.99)', 1)}</div>
-      <label class="check"><input type="checkbox" name="staff_behaviour" ${s.staff_behaviour ? 'checked' : ''}>خمّن الويتر من حركته لو اليونيفورم مش متحدد</label></section>
+      ${num('order_visit', 'لو الويتر وقف المدة دي وماكتبش، اسألني عن الطلب (ثواني)', 1)}${num('serve_visit', 'لو وقف بعد الطلب ومشوفناش أكل، اسألني (ثواني)', 1)}
+      ${num('serve_gap', 'أقل وقت بين الطلب والأكل (ثواني)', 1)}${num('photo_days', 'احتفظ بصور اللحظات (أيام، 0 يوقفها)', 1)}</div>
+      <label class="check"><input type="checkbox" name="trust_visits" ${s.trust_visits ? 'checked' : ''}>الويترز عندي بيحفظوا الطلب من غير كتابة: احسب وقفة الويتر على إنها طلب من غير ما تسألني</label></section>
     ${web ? `<section class="section"><h2>تنبيهات على الموبايل</h2><p class="muted">Telegram والـ Webhook وتشغيل كاميرات المطعم موجودين في البرنامج المتسطب. <a href="${ZIP}">نزّله لويندوز</a></p></section><!--` : ''}
     <section class="section"><h2>تنبيهات على الموبايل</h2>
       <p class="muted">اعمل بوت من BotFather على Telegram وحط الـ token والـ chat id. الـ Webhook بيوصلك بأي نظام تاني زي n8n أو واتساب.</p>
@@ -554,7 +675,7 @@ function settings() {
       <option value="yolox_s" ${s.model === 'yolox_s' ? 'selected' : ''}>متوازن (لحد 4 كاميرات تقريباً على جهاز عادي)</option>
       <option value="yolox_tiny" ${s.model === 'yolox_tiny' ? 'selected' : ''}>سريع (لكاميرات أكتر، وأقل دقة مع الناس البعيدة)</option></select></label>
       <label class="check"><input type="checkbox" name="blur_heads" ${s.blur_heads ? 'checked' : ''}>غطّي وشوش الناس في العرض</label>
-      <p class="muted">البرنامج مابيتعرفش على الوشوش ومابيسجلش فيديو. كل حاجة بتفضل على الجهاز ده.</p></section>${web ? '-->' : ''}
+      <p class="muted">البرنامج مابيتعرفش على هوية حد ومابيسجلش فيديو. بيحفظ صورة لكل لحظة مهمة، على الجهاز ده بس.</p></section>${web ? '-->' : ''}
     <div><button class="btn primary">احفظ الإعدادات</button></div></form>`
   const f = $('#form')
   const save = async () => {
@@ -607,4 +728,8 @@ function go() {
 }
 soundButton()
 addEventListener('hashchange', go)
-refresh().then(() => { go(); connect() }).catch(e => console.warn(e.message))
+refresh().then(async () => {
+  go(); connect()
+  // The hosted page opens on real footage.
+  if (web && !config.cameras.length) { try { await api('sample', 'POST'); await refresh(); go() } catch (e) { console.warn(e.message) } }
+}).catch(e => console.warn(e.message))

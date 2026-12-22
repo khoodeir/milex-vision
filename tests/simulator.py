@@ -12,8 +12,8 @@ import time
 import cv2
 import numpy as np
 
-from .detector import PERSON
-from .staff import signature
+from milex.detector import PERSON
+from milex.staff import signature
 
 W, H = 960, 540
 FLOOR = (12.0, 8.0)

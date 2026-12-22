@@ -15,7 +15,6 @@ def main():
     p = argparse.ArgumentParser(prog="milex", description="MilEx Vision")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8088)
-    p.add_argument("--demo", action="store_true", help="simulated restaurant, separate database")
     p.add_argument("--data", type=Path, default=ROOT / "data")
     p.add_argument("--no-browser", action="store_true")
     a = p.parse_args()
@@ -30,11 +29,8 @@ def main():
     from .store import Store
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    store = Store(a.data / ("demo-2.db" if a.demo else "milex.db"))
-    if a.demo:
-        from .demo import seed
-        seed(store)
-    app = create_app(store, ROOT / "models", password, a.demo)
+    store = Store(a.data / "milex.db")
+    app = create_app(store, ROOT / "models", password, a.data / "videos")
     url = f"http://localhost:{a.port}"
     print(f"\n  MilEx Vision  ->  {url}\n")
     if not a.no_browser:

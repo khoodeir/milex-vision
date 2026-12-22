@@ -1,6 +1,5 @@
 /** The 3D hall. Every table has a pendant lamp whose colour IS the table's state. */
 import * as T from './vendor/three.min.js'
-import { Lens, CAMERAS } from './browser/sim.js'
 
 export const LIGHT = { empty: 0x3A4E78, waiting: 0xFFB637, ordered: 0x5C9BFF, eating: 0x3FD596, late: 0xFF4B3E }
 const SHIRTS = [0xC94B4B, 0x4FA565, 0xE0B23C, 0xD9DCE3, 0xA05AA8, 0x4C8FB8]
@@ -242,24 +241,3 @@ export class Hall {
   }
   stop() { cancelAnimationFrame(this.raf); this.watch.disconnect(); this.eye.disconnect(); this.renderer.dispose(); this.renderer.forceContextLoss() }
 }
-
-/** What the simulated security cameras film: one renderer shared by both lenses. */
-export class Footage {
-  constructor(script) {
-    this.script = script; this.world = new World([12, 8]); this.world.scene.fog = null; this.renderer = makeRenderer(document.createElement('canvas'), { preserveDrawingBuffer: true })
-    this.renderer.setSize(960, 540, false); this.world.scene.background = new T.Color(0x0E1B3A)
-    this.world.setTables(script.TABLES.map(([x, y], i) => ({ id: i, x, y, count: 4, phase: 'empty' })))
-    for (const t of this.world.tables.values()) for (const o of [t.shade, t.beam, t.pool, t.bulb]) o.visible = false
-    this.lens = {}
-    for (const [k, { pos, look }] of Object.entries(CAMERAS)) { const c = this.lens[k] = new T.PerspectiveCamera(2 * Math.atan(270 / 560) * 180 / Math.PI, 16 / 9, .1, 60); c.position.set(pos[0], pos[2], pos[1]); c.lookAt(look[0], look[2], look[1]) }
-    this.world.sun.intensity = 2.4
-  }
-  draw(t, targets) {
-    const dt = Math.min(.1, Math.max(0, t - (this.t ?? t))); this.t = t
-    this.world.setPeople(this.script.people(t), true)
-    this.script.TABLES.forEach((_, i) => { this.world.tables.get(i).food.visible = this.script.hasFood(i, t) })
-    this.world.step(dt, t)
-    for (const [key, canvas] of targets) { this.renderer.render(this.world.scene, this.lens[key]); canvas.getContext('2d').drawImage(this.renderer.domElement, 0, 0) }
-  }
-}
-export { Lens }

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
 import hmac
 import io
 import json
+import re
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -20,10 +23,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import __version__
+from . import __version__, cameras
 from .engine import Engine, public_camera
 from .notify import send
-from .sources import BRANDS, brand_url
+from .sources import BRANDS, brand_url, grab
 from .store import Store
 
 WEB = Path(__file__).resolve().parent.parent / "web"
@@ -60,6 +63,26 @@ class CameraIn(BaseModel):
         return url
 
 
+class CheckIn(BaseModel):
+    brand: str = ""                      # empty: work it out
+    host: str = Field("", max_length=200, pattern=r"^[\w.\-]*$")
+    port: int = Field(554, ge=1, le=65535)
+    user: str = Field("", max_length=200)
+    password: str = Field("", max_length=200)
+    sub: bool = True
+    url: str = Field("", max_length=2000)
+
+
+class Channel(BaseModel):
+    channel: int = Field(ge=1, le=256)
+    name: str = Field(min_length=1, max_length=60)
+    area: str = Field(min_length=1, max_length=60)
+
+
+class ManyIn(CheckIn):
+    channels: list[Channel] = Field(min_length=1, max_length=64)
+
+
 class CameraPatch(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=60)
     area: str | None = Field(None, min_length=1, max_length=60)
@@ -94,6 +117,7 @@ class Click(BaseModel):
     camera_id: int
     x: float
     y: float
+    staff: bool = True
 
 
 class SettingsIn(BaseModel):
@@ -107,6 +131,8 @@ class SettingsIn(BaseModel):
     food_late: float | None = Field(None, ge=0, le=14400)
     staff_threshold: float | None = Field(None, ge=0.4, le=0.99)
     staff_behaviour: bool | None = None
+    trust_visits: bool | None = None
+    photo_days: int | None = Field(None, ge=0, le=365)
     blur_heads: bool | None = None
     floor_size: tuple[float, float] | None = None
     telegram_token: str | None = Field(None, max_length=200, pattern=r"^[\w:\-]*$")
@@ -114,7 +140,7 @@ class SettingsIn(BaseModel):
     webhook_url: str | None = Field(None, max_length=1000, pattern=r"^(https?://\S+)?$")
 
 
-def create_app(store: Store, models: Path, password: str = "", demo: bool = False) -> FastAPI:
+def create_app(store: Store, models: Path, password: str = "", videos: Path = Path("data/videos")) -> FastAPI:
     engine = Engine(store, models)
     token = secrets.token_urlsafe(32)
 
@@ -184,10 +210,96 @@ def create_app(store: Store, models: Path, password: str = "", demo: bool = Fals
         s = store.settings()
         for k in SECRETS:
             s[k] = bool(s[k])
-        s["staff_colors"] = [c["color"] for c in s["staff_colors"]]
-        return {"version": __version__, "demo": demo, "settings": s,
+        s["staff_colors"] = [{"color": c["color"], "guest": bool(c.get("guest"))} for c in s["staff_colors"]]
+        return {"version": __version__, "settings": s,
                 "cameras": [public_camera(c) for c in store.cameras()],
                 "tables": store.tables(), "zones": store.zones()}
+
+    # finding and checking real cameras ----------------------------------------
+    @app.get("/api/discover")
+    def discover():
+        return cameras.discover()
+
+    def preview(url: str) -> str | None:
+        data = grab(url)
+        return "data:image/jpeg;base64," + base64.b64encode(data).decode() if data else None
+
+    @app.post("/api/check")
+    def check(body: CheckIn):
+        """Try the connection for real and show a picture from every channel, before anything is saved."""
+        if body.url:
+            url = CameraIn(name="x", kind="ip", url=body.url).address()
+            error = cameras.why(url) if urlsplit(url).scheme == "rtsp" else ""
+            photo = None if error else preview(url)
+            return {"brand": "", "channels": [{"channel": 1, "photo": photo}] if photo else [],
+                    "error": error or ("" if photo else "الرابط بيرد بس مفيش صورة منه")}
+        if not body.host or body.brand and body.brand not in BRANDS:
+            raise HTTPException(422, "اكتب عنوان الكاميرا (IP)")
+        login = (body.host, body.user, body.password)
+        found = cameras.find_channels(*login, body.port, body.brand, body.sub)
+        urls = [brand_url(found["brand"], *login, c, body.sub, body.port) for c in found["channels"]]
+        with ThreadPoolExecutor(3) as pool:
+            photos = list(pool.map(preview, urls[:16])) + [None] * len(urls[16:])
+        return {**found, "channels": [{"channel": c, "photo": p} for c, p in zip(found["channels"], photos)]}
+
+    @app.post("/api/cameras/many")
+    def add_many(body: ManyIn):
+        if body.brand not in BRANDS or not body.host:
+            raise HTTPException(422, "اختبر الاتصال الأول")
+        ids = [store.add_camera(c.name.strip(), c.area.strip() or "الصالة", "ip", brand_url(
+            body.brand, body.host, body.user, body.password, c.channel, body.sub, body.port)) for c in body.channels]
+        engine.reload()
+        return {"ids": ids}
+
+    @app.post("/api/videos")
+    async def upload(request: Request, name: str = "video.mp4"):
+        """A recording from any computer that has the dashboard open."""
+        suffix = Path(name).suffix.lower()
+        if suffix not in (".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".ts", ".dav"):
+            raise HTTPException(422, "ده مش ملف فيديو")
+        videos.mkdir(parents=True, exist_ok=True)
+        path = videos / f"{re.sub(r'[^0-9A-Za-z]+', '-', Path(name).stem).strip('-')[:40] or 'video'}-{int(time.time())}{suffix}"
+        size = 0
+        try:
+            with open(path, "wb") as f:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > 8 << 30:
+                        raise HTTPException(413, "الفيديو أكبر من 8 جيجا")
+                    f.write(chunk)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return {"path": str(path.resolve())}
+
+    @app.post("/api/sample")
+    def sample():
+        """A real restaurant, filmed for real: free stock footage, downloaded on request."""
+        from .sample import add_sample
+        try:
+            cid = add_sample(store, videos)
+        except OSError:
+            raise HTTPException(502, "الفيديو ماتحمّلش. راجع الإنترنت وجرب تاني")
+        engine.reload()
+        return {"id": cid}
+
+    # what was seen, with its picture --------------------------------------------
+    @app.get("/api/moments")
+    def moments(start: float = 0, limit: int = 200):
+        return store.moments(min(max(limit, 1), 1000), start)
+
+    @app.get("/api/moments/{mid}.jpg")
+    def moment_photo(mid: int):
+        row = store.all("SELECT photo FROM moments WHERE id=?", mid)
+        if not row or not row[0]["photo"]:
+            raise HTTPException(404, "الصورة مش موجودة")
+        return Response(row[0]["photo"], media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+    @app.post("/api/moments/{mid}/{verdict}")
+    def judge(mid: int, verdict: Literal["yes", "no"]):
+        if not engine.answer(mid, verdict == "yes"):
+            raise HTTPException(404, "الحدث مش موجود")
+        return {"ok": True}
 
     # cameras ---------------------------------------------------------------
     @app.post("/api/cameras")
@@ -285,8 +397,9 @@ def create_app(store: Store, models: Path, password: str = "", demo: bool = Fals
         running(body.camera_id)
         sample = engine.sample_staff(body.camera_id, body.x, body.y)
         if sample is None:
-            raise HTTPException(404, "مفيش شخص واضح في المكان ده. اضغط على جسم الويتر")
-        store.save_settings({"staff_colors": (store.settings()["staff_colors"] + [sample])[-12:]})
+            raise HTTPException(404, "مفيش شخص واضح في المكان ده. اضغط على جسمه")
+        sample["guest"] = not body.staff
+        store.save_settings({"staff_colors": (store.settings()["staff_colors"] + [sample])[-24:]})
         engine.reload()
         return {"color": sample["color"]}
 

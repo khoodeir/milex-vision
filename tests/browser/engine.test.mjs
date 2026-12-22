@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Engine, homography, signature, similarity, Table, Tracker, DEFAULTS } from '../../web/browser/engine.js'
-import { buildDemo } from '../../web/browser/demo.js'
-import * as sim from '../../web/browser/sim.js'
+import { compare, Dishes, Engine, homography, signature, similarity, Table, Tracker, vote, DEFAULTS } from '../../web/browser/engine.js'
+import { buildDemo } from './demo.js'
+import * as sim from './sim.js'
 
 const random = seed => () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 }
 
@@ -23,8 +23,8 @@ for (const seed of [1, 2, 3, 4, 5]) test(`restaurant story, seed ${seed}`, () =>
   })
 })
 
-const rules = { ...DEFAULTS, serve_gap: 60, food_late: 600 }
-function drive(table, from, seconds, seen) { const ev = []; for (let t = from; t < from + seconds; t += .5) ev.push(...table.update(t, { guests: 0, staff: false, ware: 0, ...seen }, rules)); return ev.map(e => e.type) }
+const rules = { ...DEFAULTS, trust_visits: true, serve_gap: 60, food_late: 600 }
+function drive(table, from, seconds, seen) { const ev = []; for (let t = from; t < from + seconds; t += .5) ev.push(...table.update(t, { guests: 0, staff: false, writing: false, food: null, drink: null, ...seen }, rules)); return ev.map(e => e.type) }
 test('table life cycle', () => {
   const t = new Table(1)
   drive(t, 0, 6, { guests: 1 }); drive(t, 6, 20, {}); assert.equal(t.phase, 'empty', 'passer-by')
@@ -50,4 +50,40 @@ test('homography and uniform', () => {
   assert.equal(homography({ image: [[0, 0], [.1, .1], [.2, .2], [.3, .3]], floor: [[0, 0], [1, 1], [2, 2], [3, 3]] }), null)
   const c = (...rgb) => signature(Array.from({ length: 50 }, () => [...rgb, 255]).flat())
   assert.ok(similarity(c(20, 60, 110), c(24, 66, 120)) > .9 && similarity(c(20, 60, 110), c(200, 40, 40)) < .3)
+})
+const seat = t => { drive(t, 0, 30, { guests: 2 }) }
+const strict = { ...DEFAULTS }
+function watch(table, from, seconds, seen) { const ev = []; for (let t = from; t < from + seconds; t += .5) ev.push(...table.update(t, { guests: 2, staff: false, writing: false, food: null, drink: null, ...seen }, strict)); return ev.map(e => e.type) }
+test('writing proves an order, a visit alone only asks', () => {
+  const a = new Table(1); seat(a)
+  assert.deepEqual(watch(a, 30, 4, { staff: true, writing: true }), ['ordered']); assert.equal(a.order_source, 'writing')
+  const b = new Table(2); seat(b)
+  assert.deepEqual([...watch(b, 30, 12, { staff: true }), ...watch(b, 42, 10, {})], ['ask_order']); assert.equal(b.phase, 'waiting')
+})
+test('a new plate of food ends the wait, and stays rejected once rejected', () => {
+  const t = new Table(1); seat(t)
+  watch(t, 30, 5, { staff: true, writing: true })
+  assert.deepEqual(watch(t, 35, 5, { food: 20 }), [], 'was there before the order')
+  assert.deepEqual(watch(t, 40, 5, { food: 41 }), ['served'])
+  t.unserve(); assert.deepEqual(watch(t, 45, 10, { food: 41 }), []); assert.equal(t.phase, 'ordered')
+})
+test('only dishes a waiter puts down count as brought', () => {
+  const d = new Dishes(), cup = [100, 100, 130, 130], plate = [300, 100, 380, 140]
+  for (let t = 0; t < 5; t++) d.update(t, [cup], null)
+  for (let t = 5; t < 11; t++) { d.update(t, [cup, plate, [500 + t * 60, 50, 540 + t * 60, 90]], [5, t]); const u = d.unsure(t); if (u) u.kind ? compare(u, '') : vote(u, 'food', t) }
+  assert.deepEqual(d.items.filter(i => i.kind).map(i => [Math.round(i.at[0]), i.first]), [[340, 5]], 'not the old cup, not the tray still moving')
+})
+test('answers correct the table', () => {
+  const e = new Engine(), id = e.addTable()
+  const see = (from, n, o) => { for (let t = from; t < from + n; t += .5) for (const ev of e.fsm.get(id).update(t, { guests: 2, staff: false, writing: false, ...o }, e.settings)) e.handle(ev, t) }
+  see(0, 30, {}); see(30, 12, { staff: true }); see(42, 8, {})
+  const q = e.state().moments[0]; assert.equal(q.type, 'ask_order')
+  e.answer(q.id, true); assert.equal(e.state().tables[0].phase, 'ordered')
+  const o = e.state().moments.find(m => m.type === 'ordered'); e.answer(o.id, false)
+  assert.equal(e.state().tables[0].phase, 'waiting'); assert.equal(e.sessions[0].corrected, 1)
+})
+test('food from before the visit did not arrive now', () => {
+  const d = new Dishes()
+  for (let t = 0; t < 9; t++) { d.update(t, [[100, 100, 140, 140]], [0, t]); const u = d.unsure(t); if (u) u.kind ? compare(u, 'food') : vote(u, 'food', t) }
+  assert.equal(d.items[0].kind, 'food'); assert.equal(d.arrived('food'), undefined)
 })
