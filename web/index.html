@@ -4,27 +4,25 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MilEx Vision</title>
-<link rel="icon" href="logo.png">
+<meta name="description" content="متابعة ترابيزات المطعم لحظة بلحظة من الكاميرات الموجودة">
+<meta name="theme-color" content="#0B1730">
+<link rel="icon" href="icon.svg">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<aside class="side">
-  <img class="logo" src="logo.png" alt="MilEx">
+<header class="bar">
+  <a class="logo" href="#hall"><img src="logo-dark.svg" alt="MilEx" width="118" height="30"></a>
   <nav id="nav">
     <a href="#hall">الصالة</a>
     <a href="#cameras">الكاميرات</a>
     <a href="#reports">التقارير</a>
     <a href="#settings">الإعدادات</a>
   </nav>
-  <div class="side-foot">
-    <button id="sound" class="btn"></button>
-    <p id="link" class="muted"></p>
-  </div>
-</aside>
-<main>
-  <div id="banner"></div>
-  <div id="page"></div>
-</main>
+  <p id="link" class="muted"></p>
+  <button id="sound" class="btn"></button>
+</header>
+<div id="banner"></div>
+<main id="page"><p class="loading">بنفتح الصالة…</p></main>
 <div id="toasts" role="alert"></div>
 <dialog id="dialog"></dialog>
 <script type="module" src="app.js"></script>

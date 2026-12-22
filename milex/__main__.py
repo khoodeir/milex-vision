@@ -30,7 +30,7 @@ def main():
     from .store import Store
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    store = Store(a.data / ("demo.db" if a.demo else "milex.db"))
+    store = Store(a.data / ("demo-2.db" if a.demo else "milex.db"))
     if a.demo:
         from .demo import seed
         seed(store)

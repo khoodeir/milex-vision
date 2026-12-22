@@ -9,6 +9,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 HIGH, LOW = 0.4, 0.15
+START = 0.5  # flowers and coats often score 0.4-0.5; real people pass this within a few frames
 
 
 @dataclass
@@ -79,6 +80,8 @@ class Tracker:
         self._match(free, weak, boxes, scores, ts, 0.35)
 
         for i in strong:
+            if scores[i] < START:
+                continue
             t = Track(self._next, boxes[i].copy(), ts, ts, float(scores[i]))
             t.history.append((ts, t.center))
             self._next += 1

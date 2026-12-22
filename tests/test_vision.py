@@ -52,6 +52,13 @@ def test_weak_detection_keeps_but_never_starts_a_track():
     assert len(tr.update(box, [0.2], 3)) == 1
 
 
+def test_doubtful_detection_is_never_counted():
+    tr = Tracker()
+    box = np.array([[10.0, 10, 60, 160]])
+    for i in range(10):
+        assert not tr.update(box, np.array([0.45]), i * 0.5)
+
+
 def test_uniform_matching():
     def person(bgr):
         img = np.zeros((100, 50, 3), np.uint8)

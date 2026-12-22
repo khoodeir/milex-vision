@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ar" dir="rtl" data-web>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MilEx Vision</title>
+<meta name="description" content="متابعة ترابيزات المطعم لحظة بلحظة من الكاميرات الموجودة">
+<meta name="theme-color" content="#0B1730">
+<meta property="og:title" content="MilEx Vision">
+<meta property="og:description" content="متابعة ترابيزات المطعم لحظة بلحظة من الكاميرات الموجودة">
+<meta property="og:image" content="https://khoodeir.github.io/milex-vision/docs/hall.png">
+<link rel="icon" href="web/icon.svg">
+<link rel="stylesheet" href="web/style.css">
+<link rel="modulepreload" href="web/app.js">
+<link rel="modulepreload" href="web/browser/backend.js">
+<link rel="modulepreload" href="web/browser/engine.js">
+<link rel="modulepreload" href="web/browser/demo.js">
+<link rel="modulepreload" href="web/browser/sim.js">
+<link rel="modulepreload" href="web/scene.js">
+<link rel="modulepreload" href="web/vendor/three.min.js">
+<link rel="preload" href="web/fonts/plex-arabic-400.woff2" as="font" type="font/woff2" crossorigin>
+</head>
+<body>
+<header class="bar">
+  <a class="logo" href="#hall"><img src="web/logo-dark.svg" alt="MilEx" width="118" height="30"></a>
+  <nav id="nav">
+    <a href="#hall">الصالة</a>
+    <a href="#cameras">الكاميرات</a>
+    <a href="#reports">التقارير</a>
+    <a href="#settings">الإعدادات</a>
+  </nav>
+  <p id="link" class="muted"></p>
+  <button id="sound" class="btn"></button>
+</header>
+<div id="banner"></div>
+<main id="page"><p class="loading">بنفتح الصالة…</p></main>
+<div id="toasts" role="alert"></div>
+<dialog id="dialog"></dialog>
+<noscript>MilEx Vision محتاج JavaScript عشان يشتغل.</noscript>
+<script type="module" src="web/app.js"></script>
+</body>
+</html>

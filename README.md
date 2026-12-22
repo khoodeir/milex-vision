@@ -1,6 +1,6 @@
 <div dir="rtl">
 
-<img src="web/logo.png" alt="MilEx" width="220">
+<picture><source media="(prefers-color-scheme: dark)" srcset="web/logo-dark.svg"><img src="web/logo.svg" alt="MilEx" width="220"></picture>
 
 # MilEx Vision
 
@@ -11,7 +11,13 @@
 - **تنبيه** لو ترابيزة استنت أكتر من الوقت اللي تحدده: على الشاشة بصوت، وعلى Telegram، أو Webhook لأي نظام تاني.
 - تقارير: متوسط الانتظار، مدة القعدة، ساعات الزحمة، وملف Excel.
 
-![الصالة](docs/hall.png)
+## [افتح البرنامج دلوقتي](https://khoodeir.github.io/milex-vision/)
+
+شغال من المتصفح على طول، من غير تثبيت: مطعم تجريبي حي، أو جرّبه على فيديو من جهازك. الفيديو بيتحلل عندك ومابيترفعش لأي مكان.
+
+[![الصالة](docs/hall.png)](https://khoodeir.github.io/milex-vision/)
+
+كاميرات المطعم نفسها (IP و DVR) ويوتيوب والتنبيهات على Telegram محتاجين البرنامج المتسطب، لأن المتصفح مابيقدرش يوصل للكاميرات مباشرة.
 
 ## التشغيل على ويندوز
 
@@ -88,13 +94,15 @@ milex/fusion.py     multi-camera merging
 milex/engine.py     wires it all together
 milex/app.py        API and WebSocket
 milex/demo.py       two-camera restaurant simulator
-web/                dashboard, no build step
+web/                dashboard and 3D hall, no build step
+web/browser/        the same engine in JavaScript, for the hosted page
+index.html          hosted page (GitHub Pages)
 ```
 
 ```powershell
-pip install -r requirements-dev.txt; python -m pytest
+pip install -r requirements-dev.txt; python -m pytest; node --test tests/browser/
 ```
 
 Faster on a GPU: replace `onnxruntime` with `onnxruntime-directml` (Windows, AMD/Intel/NVIDIA) or `onnxruntime-gpu` (CUDA).
 
-Third party: [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) (Apache-2.0), IBM Plex Sans Arabic (OFL-1.1).
+Third party: [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) (Apache-2.0), [three.js](https://threejs.org) (MIT), [ONNX Runtime Web](https://onnxruntime.ai) (MIT), IBM Plex Sans Arabic (OFL-1.1).

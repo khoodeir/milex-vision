@@ -42,7 +42,8 @@ class Camera:
         f = f / np.linalg.norm(f)
         right = np.cross(f, [0, 0, 1])
         right /= np.linalg.norm(right)
-        self.axes = np.stack([right, np.cross(f, right), f])
+        # The floor plan has y pointing down, so mirror x to match what a real camera shows.
+        self.axes = np.stack([-right, np.cross(f, right), f])
         self.focal = 560
 
     def project(self, x, y, z=0.0):
