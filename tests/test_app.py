@@ -1,0 +1,212 @@
+"""End to end: simulated two-camera restaurant through the real engine and API."""
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from milex import demo
+from milex.app import create_app
+from milex.engine import Engine
+from milex.store import Store
+from milex.tables import Observation
+
+
+class NoSource:
+    status, error = "live", ""
+
+    def __init__(self, *_):
+        pass
+
+    def stop(self):
+        pass
+
+    def latest(self):
+        return 0, 0, None, None
+
+
+@pytest.fixture
+def store(monkeypatch):
+    monkeypatch.setattr("milex.engine.Source", NoSource)
+    s = Store(":memory:")
+    demo.seed(s)
+    return s
+
+
+def simulate(engine, seconds, start=0.0, step=0.4, watch=None):
+    cams = {c.cfg["url"]: (c, demo.Demo(c.cfg["url"])) for c in engine.cameras.values()}
+    n = 0
+    t = start
+    while t < start + seconds:
+        n += 1
+        now = demo.EPOCH + t
+        for cam, sim in cams.values():
+            frame, dets = sim.render(now)
+            engine.ingest(cam, n, now, frame, *dets)
+        engine.tick(now)
+        if watch:
+            watch(t, engine)
+        t += step
+
+
+@pytest.mark.parametrize("seed", [1, 4])
+def test_restaurant_story(store, tmp_path, monkeypatch, seed):
+    monkeypatch.setattr(demo, "EPOCH", 1.7e9 + seed * 997.123)   # also fixes the random noise
+    engine = Engine(store, tmp_path)
+    worst = []
+
+    def watch(t, e):
+        phases = [e.tables[i].phase for i in e.tables]
+        worst.append(len(phases))
+        for i, table in enumerate(e.tables.values()):
+            assert table.guests <= demo.GUESTS[i], "guests were counted twice"
+
+    simulate(engine, 205, watch=watch)
+    engine._save_progress()
+    assert set(worst) == {6}, "8 zones in 2 cameras must stay 6 tables"
+    rows = {r["table_name"]: r for r in store.all("SELECT * FROM sessions")}
+    assert set(rows) == {str(i) for i in range(1, 7)}
+    for i in range(6):
+        row = rows[str(i + 1)]
+        real_seat = demo.EPOCH + demo.STARTS[i] + 5
+        assert abs(row["seated_at"] - real_seat) < 5
+        assert row["guests_max"] == demo.GUESTS[i]
+        wait = row["order_at"] - row["seated_at"]
+        assert abs(wait - (demo.ORDER[i])) < 9
+    assert [n for n, r in rows.items() if r["late"]] == ["5"]
+    alerts = store.all("SELECT * FROM alerts")
+    assert alerts[0]["type"] == "order_late" and alerts[0]["ack_at"], "closes itself once ordered"
+    assert rows["1"]["served_at"] and rows["1"]["left_at"]
+
+
+@pytest.mark.parametrize("calibrated", [True, False])
+def test_every_person_is_counted_once(store, tmp_path, monkeypatch, calibrated):
+    monkeypatch.setattr(demo, "EPOCH", 1.7e9)
+    if not calibrated:
+        store.run("UPDATE cameras SET calibration=NULL")
+    engine = Engine(store, tmp_path)
+    simulate(engine, 104)
+    monkeypatch.setattr("milex.engine.time.time", lambda: demo.EPOCH + 104)
+    kpi = engine.state()["kpi"]
+    assert (kpi["tables"], kpi["busy"], kpi["free"]) == (6, 5, 1)
+    if calibrated:
+        assert abs(kpi["guests"] - sum(demo.GUESTS[:5])) <= 1
+        assert kpi["staff"] == 2
+    else:                       # best single view: may miss people, never invents them
+        assert 11 <= kpi["guests"] <= sum(demo.GUESTS[:5])
+
+
+def test_new_zone_links_to_table_known_by_other_camera(store, tmp_path):
+    ids = {t["name"]: t["id"] for t in store.tables()}
+    a, b = store.cameras()
+    engine = Engine(store, tmp_path)
+    cam = demo.Camera("b")
+    for i in (1, 4):
+        store.run("DELETE FROM zones WHERE camera_id=? AND table_id=?", b["id"], ids[str(i + 1)])
+        engine.reload()
+        assert engine.match_table(b["id"], cam.zone(i)) == ids[str(i + 1)]
+    # Table 3 is only visible to camera b, so it must not be glued to anything.
+    store.run("DELETE FROM zones WHERE camera_id=? AND table_id=?", b["id"], ids["3"])
+    engine.reload()
+    assert engine.match_table(b["id"], cam.zone(2)) is None
+
+
+def test_offline_cameras_freeze_tables(store, tmp_path):
+    engine = Engine(store, tmp_path)
+    simulate(engine, 20)
+    before = engine.tables[1].phase
+    for i in range(200):
+        engine.tick(demo.EPOCH + 40 + i)
+    assert engine.tables[1].phase == before == "waiting"
+    assert 1 in engine.blind
+
+
+def test_restart_keeps_sessions(store, tmp_path):
+    engine = Engine(store, tmp_path)
+    simulate(engine, 20)
+    engine._save_progress()
+    again = Engine(store, tmp_path)
+    assert again.tables[1].phase == "waiting"
+    assert again.tables[1].seated_at == engine.tables[1].seated_at
+    assert len(store.open_sessions()) == 1
+
+
+@pytest.fixture
+def client(store, tmp_path):
+    with TestClient(create_app(store, tmp_path)) as c:
+        yield c
+
+
+def test_api_hides_credentials(client, store):
+    r = client.post("/api/cameras", json={"name": "x", "kind": "ip", "brand": "dahua",
+                                          "host": "10.0.0.2", "user": "admin", "password": "s3cret"})
+    assert r.status_code == 200
+    client.put("/api/settings", json={"telegram_token": "123:abcSECRET"})
+    text = client.get("/api/config").text + client.get("/api/state").text
+    assert "s3cret" not in text and "abcSECRET" not in text
+    assert "s3cret" in store.cameras()[-1]["url"]
+
+
+def test_api_rejects_bad_input(client):
+    post = lambda **k: client.post("/api/cameras", json={"name": "x", **k}).status_code
+    assert post(kind="ip", url="file:///etc/passwd") == 422
+    assert post(kind="usb", url="abc") == 422
+    assert post(kind="demo", url="a") == 422
+    assert client.post("/api/cameras/1/zones", json={"polygon": [[0, 0], [2, 0], [0, 1]]}).status_code == 422
+    assert client.post("/api/alerts/1/ack", headers={"origin": "http://evil.test"}).status_code == 403
+    assert client.get("/api/state", headers={"host": "evil.test"}).status_code == 400
+
+
+def test_zone_and_table_lifecycle(client, store):
+    poly = [[0.1, 0.1], [0.2, 0.1], [0.2, 0.2]]
+    tid = client.post("/api/cameras/1/zones", json={"polygon": poly}).json()["table_id"]
+    assert store.tables()[-1]["name"] == "7"
+    assert client.post("/api/cameras/2/zones", json={"polygon": poly, "table_id": tid}).status_code == 200
+    client.delete(f"/api/cameras/1/zones/{tid}")
+    assert any(t["id"] == tid for t in store.tables()), "still visible from camera 2"
+    client.delete(f"/api/cameras/2/zones/{tid}")
+    assert not any(t["id"] == tid for t in store.tables())
+    assert client.post(f"/api/tables/{tid}/ordered").status_code == 404
+    assert client.post("/api/tables/1/ordered").status_code == 409
+
+
+def test_password(store, tmp_path):
+    with TestClient(create_app(store, tmp_path, "long-password")) as c:
+        assert c.get("/api/state").status_code == 401
+        assert c.get("/api/cameras/1/frame.jpg").status_code == 401
+        assert c.post("/api/login", json={"password": "nope"}).status_code == 401
+        assert c.post("/api/login", json={"password": "long-password"}).status_code == 200
+        assert c.get("/api/state").status_code == 200
+
+
+def test_camera_quality_hints(store, tmp_path):
+    engine = Engine(store, tmp_path)
+    cam = engine.cameras[1]
+    dark = np.full((360, 640, 3), 10, np.uint8)
+    assert "ضلمة" in engine._quality(cam, dark)[0]
+    assert not engine._quality(cam, demo.Demo("a").render(demo.EPOCH + 5)[0])
+
+
+def test_corrections_and_csv(client, store):
+    engine = client.app.state.engine
+    with engine.lock:
+        for i in range(30):
+            engine._handle(e) if (e := next(iter(engine.tables[1].update(
+                1000 + i, Observation(2), engine.rules())), None)) else None
+    store.run("UPDATE tables SET name='=1+1' WHERE id=1")
+    store.run("UPDATE sessions SET table_name='=1+1'")
+    assert store.report(0, 5000)["untouched"] == 1
+    assert client.post("/api/tables/1/ordered").status_code == 200
+    assert store.report(0, 5000)["untouched"] == 0
+    text = client.get("/api/report.csv?start=0&end=5000").content.decode("utf-8-sig")
+    assert "'=1+1" in text and len(text.strip().splitlines()) == 2
+    client.post("/api/tables/1/clear")
+    assert len(client.get("/api/tables/1/visits").json()) == 1
+
+
+def test_report(store):
+    store.run("INSERT INTO sessions(table_id,table_name,seated_at,order_at,left_at,guests_max,late)"
+              " VALUES(1,'1',1000,1120,2800,3,0)")
+    r = store.report(0, 5000)
+    assert (r["sessions"], r["guests"], r["avg_wait"], r["avg_stay"]) == (1, 3, 120, 1800)
+    assert sum(r["hours"]) == 1 and np.isclose(r["tables"][0]["avg_wait"], 120)
+    assert store.report(5000, 6000)["avg_wait"] is None
