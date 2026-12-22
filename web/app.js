@@ -200,11 +200,11 @@ function stage(id, el, width = 960) {
   let alive = true, timer
   const next = wait => { timer = setTimeout(() => { if (alive) img.src = `/api/cameras/${id}/frame.jpg?w=${width}&t=${Date.now()}` }, wait) }
   const s = {
-    el, svg, w: 1000, h: 562, extra: '',
+    el, svg, w: 1000, h: 562, extra: '', seen: false,
     draw(tracks = true) {
       const cam = state?.cameras.find(c => c.id === id)
       if (!cam) return
-      el.classList.toggle('live', cam.status === 'live' && !!img.naturalWidth)
+      el.classList.toggle('live', cam.status === 'live' && s.seen)
       $('.msg', el).textContent = cam.error || STATUS[cam.status] + '…'
       const pts = poly => poly.map(([x, y]) => `${x * s.w},${y * s.h}`).join(' ')
       const zones = config.zones.filter(z => z.camera_id === id).map(z => {
@@ -223,6 +223,7 @@ function stage(id, el, width = 960) {
   }
   img.onload = () => {
     if (!alive) return
+    s.seen = true
     s.h = 1000 * img.naturalHeight / img.naturalWidth
     el.style.aspectRatio = `${img.naturalWidth}/${img.naturalHeight}`
     svg.setAttribute('viewBox', `0 0 1000 ${s.h}`)

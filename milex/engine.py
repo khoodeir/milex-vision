@@ -530,6 +530,7 @@ class Engine:
             } for tid, info in self.names.items() if (t := self.tables.get(tid))]
             dots, guests, staff = self._people
             busy = sum(t["phase"] != EMPTY for t in tables)
+            guests = max(guests, sum(t["guests"] for t in tables))   # never below the cards
             return {
                 "now": now,
                 "kpi": {"tables": len(tables), "busy": busy, "free": len(tables) - busy,
